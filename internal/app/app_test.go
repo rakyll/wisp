@@ -3,6 +3,8 @@ package app
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -121,5 +123,69 @@ func TestSnapshotRoundTripAndSafety(t *testing.T) {
 		if err := Unpack(t.TempDir(), ".", &bad, false); err == nil {
 			t.Errorf("accepted %+v", tc)
 		}
+	}
+}
+
+func makeWorkspace(b *testing.B, files, fileSize int) string {
+	b.Helper()
+	dir := b.TempDir()
+	payload := bytes.Repeat([]byte("wisp"), fileSize/4+1)[:fileSize]
+	for i := range files {
+		sub := filepath.Join(dir, fmt.Sprintf("dir-%02d", i%10))
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("file-%03d.dat", i)), payload, 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return dir
+}
+
+var snapshotBenchCases = []struct {
+	name     string
+	files    int
+	fileSize int
+}{
+	{name: "10x10KB", files: 10, fileSize: 10 << 10},
+	{name: "50x20KB", files: 50, fileSize: 20 << 10},
+	{name: "100x100KB", files: 100, fileSize: 100 << 10},
+}
+
+func BenchmarkSnapshot(b *testing.B) {
+	for _, tc := range snapshotBenchCases {
+		b.Run(tc.name, func(b *testing.B) {
+			dir := makeWorkspace(b, tc.files, tc.fileSize)
+			b.SetBytes(int64(tc.files * tc.fileSize))
+			b.ResetTimer()
+			for b.Loop() {
+				if err := Pack(dir, ".", io.Discard); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkRestore(b *testing.B) {
+	for _, tc := range snapshotBenchCases {
+		b.Run(tc.name, func(b *testing.B) {
+			src := makeWorkspace(b, tc.files, tc.fileSize)
+			var archive bytes.Buffer
+			if err := Pack(src, ".", &archive); err != nil {
+				b.Fatal(err)
+			}
+			raw := archive.Bytes()
+			b.SetBytes(int64(tc.files * tc.fileSize))
+			b.ResetTimer()
+			for b.Loop() {
+				b.StopTimer()
+				dst := filepath.Join(b.TempDir(), "workspace")
+				b.StartTimer()
+				if err := Unpack(dst, ".", bytes.NewReader(raw), true); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
