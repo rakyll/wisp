@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,7 +27,6 @@ import (
 type Engine struct {
 	fs       wazero.FSConfig
 	preopens int
-	unmount  func()
 	spec     app.Spec
 	rt       wazero.Runtime
 	code     wazero.CompiledModule
@@ -70,26 +70,42 @@ func (e *Engine) compile(ctx context.Context, data []byte) error {
 	return nil
 }
 
-func (e *Engine) Close() {
-	_ = e.rt.Close(context.Background())
-	if e.unmount != nil {
-		e.unmount()
+func (e *Engine) Mount(workspace, scratch string) error {
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		return err
 	}
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		return err
+	}
+	e.fs = wazero.NewFSConfig().
+		WithDirMount(workspace, "/workspace").
+		WithDirMount(scratch, "/tmp")
+	e.preopens = 2
+	return nil
 }
 
-func (e *Engine) moduleConfig(ctx context.Context) wazero.ModuleConfig {
+func (e *Engine) Close() {
+	_ = e.rt.Close(context.Background())
+}
+
+func (e *Engine) moduleConfig(ctx context.Context, numPorts int) wazero.ModuleConfig {
 	// wazero's poll_oneoff sleeps for the full clock timeout even when a
 	// non-blocking socket subscription is present. Cap individual sleeps so
 	// Go's WASI netpoller wakes promptly for incoming connections while still
 	// respecting timers via SysNanotime and avoiding busy spinning.
 	const maxPollSleep = 5 * time.Millisecond
 
+	fds := make([]string, numPorts)
+	for i := range numPorts {
+		fds[i] = strconv.Itoa(3 + e.preopens + i)
+	}
+
 	cfg := wazero.NewModuleConfig().
 		WithName("").
 		WithStartFunctions().
 		WithEnv("WISP_SESSION", e.spec.Session).
-		WithEnv("WISP_LISTEN_FD", strconv.Itoa(3+e.preopens)).
-		WithArgs(append([]string{e.spec.Session}, e.spec.Args...)...).
+		WithEnv("WISP_LISTEN_FDS", strings.Join(fds, ",")).
+		WithArgs(e.spec.Session).
 		WithStdout(os.Stdout).
 		WithStderr(os.Stderr).
 		WithRandSource(rand.Reader).
@@ -99,8 +115,7 @@ func (e *Engine) moduleConfig(ctx context.Context) wazero.ModuleConfig {
 			if ns <= 0 {
 				return
 			}
-			d := min(time.Duration(ns), maxPollSleep)
-			timer := time.NewTimer(d)
+			timer := time.NewTimer(min(time.Duration(ns), maxPollSleep))
 			defer timer.Stop()
 			select {
 			case <-timer.C:
@@ -116,52 +131,66 @@ func (e *Engine) moduleConfig(ctx context.Context) wazero.ModuleConfig {
 	return cfg
 }
 
-func freePort(host string) (int, error) {
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
-	if err != nil {
-		return 0, err
+func freePorts(host string, requested []int) ([]int, error) {
+	bound := make([]int, len(requested))
+	var opened []net.Listener
+	defer func() {
+		for _, ln := range opened {
+			_ = ln.Close()
+		}
+	}()
+	for i, p := range requested {
+		if p != 0 {
+			bound[i] = p
+			continue
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			return nil, err
+		}
+		opened = append(opened, ln)
+		bound[i] = ln.Addr().(*net.TCPAddr).Port
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		return 0, err
-	}
-	return port, nil
+	return bound, nil
 }
 
-func (e *Engine) instantiate(ctx context.Context, host string, port int) (api.Module, int, error) {
+func (e *Engine) instantiate(ctx context.Context, host string, ports []int) (api.Module, []int, error) {
+	if len(ports) == 0 {
+		ports = []int{0}
+	}
+	hasAuto := slices.Contains(ports, 0)
 	attempts := 1
-	if port == 0 {
+	if hasAuto {
 		attempts = 8
 	}
-	cfg := e.moduleConfig(ctx)
+	cfg := e.moduleConfig(ctx, len(ports))
 	var lastErr error
 	for range attempts {
-		bound := port
-		if port == 0 {
-			var err error
-			bound, err = freePort(host)
-			if err != nil {
-				return nil, 0, err
-			}
+		bound, err := freePorts(host, ports)
+		if err != nil {
+			return nil, nil, err
 		}
-		sockCtx := sock.WithConfig(ctx, sock.NewConfig().WithTCPListener(host, bound))
-		mod, err := e.rt.InstantiateModule(sockCtx, e.code, cfg)
+		sockCfg := sock.NewConfig()
+		for _, p := range bound {
+			sockCfg = sockCfg.WithTCPListener(host, p)
+		}
+		mod, err := e.rt.InstantiateModule(sock.WithConfig(ctx, sockCfg), e.code, cfg)
 		if err == nil {
 			return mod, bound, nil
 		}
 		lastErr = err
-		if port != 0 || !errors.Is(err, syscall.EADDRINUSE) {
+		if !hasAuto || !errors.Is(err, syscall.EADDRINUSE) {
 			break
 		}
 	}
-	return nil, 0, lastErr
+	return nil, nil, lastErr
 }
 
-// Run pre-opens a TCP listener on host:port, notifies onReady with the bound
-// port, and runs the guest server until ctx is cancelled or the module exits.
-func (e *Engine) Run(ctx context.Context, host string, port int, onReady func(int) error) error {
+// Run pre-opens one TCP listener per port on host, notifies onReady with the
+// bound ports, and runs the guest server until ctx is cancelled or it exits.
+func (e *Engine) Run(ctx context.Context, host string, ports []int, onReady func([]int) error) error {
 	log.Printf("starting session %s", e.spec.Session)
-	mod, bound, err := e.instantiate(ctx, host, port)
+	mod, bound, err := e.instantiate(ctx, host, ports)
 	if err != nil {
 		return err
 	}

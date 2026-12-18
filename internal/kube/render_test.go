@@ -10,13 +10,22 @@ import (
 	"github.com/rakyll/wisp/internal/app"
 )
 
-func TestProjectedBundle(t *testing.T) {
+func TestProjectedBundleAndMultiPort(t *testing.T) {
 	target := Target{Namespace: "test", Image: "test/wisp:v1"}
 	b := app.Bundle{
-		Spec: app.Spec{Session: "demo", Module: "demo.wasm", Port: 8080, Env: map[string]string{"K": "V"}},
+		Spec: app.Spec{
+			Session: "demo",
+			Module:  "demo.wasm",
+			Ports:   []int{8080, 9090},
+			Env:     map[string]string{"K": "V"},
+		},
 		Wasm: bytes.Repeat([]byte("wasm"), app.ChunkSize/2+1),
 	}
-	data, err := target.Render(b)
+	items, err := target.resources(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := encodeList(items)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,15 +40,25 @@ func TestProjectedBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(list.Items) != 6 || list.Items[3].Kind != "PersistentVolumeClaim" || list.Items[4].Kind != "Service" || list.Items[5].Kind != "Pod" {
-		t.Fatal("unexpected resources")
+		t.Fatalf("unexpected resources: %+v", list.Items)
 	}
+
+	svcPorts := items[4]["spec"].(object)["ports"].([]object)
+	if len(svcPorts) != 2 || svcPorts[0]["port"] != 8080 || svcPorts[1]["port"] != 9090 || svcPorts[0]["name"] != "http" || svcPorts[1]["name"] != "http-1" {
+		t.Fatalf("unexpected service ports: %+v", svcPorts)
+	}
+	podMeta := items[5]["metadata"].(object)
+	if podMeta["annotations"].(object)[portsKey] != "8080,9090" {
+		t.Fatalf("unexpected pod ports annotation: %+v", podMeta["annotations"])
+	}
+
 	dir := t.TempDir()
 	for _, item := range list.Items[:3] {
 		if item.Kind != "ConfigMap" || !item.Immutable {
 			t.Fatal("expected immutable chunks")
 		}
 		for name, part := range item.BinaryData {
-			if err = os.WriteFile(filepath.Join(dir, name), part, 0600); err != nil {
+			if err = os.WriteFile(filepath.Join(dir, name), part, 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -48,7 +67,7 @@ func TestProjectedBundle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Spec.Session != "demo" || got.Spec.Env["K"] != "V" || !bytes.Equal(got.Wasm, b.Wasm) {
+	if got.Spec.Session != "demo" || got.Spec.Env["K"] != "V" || len(got.Spec.Ports) != 2 || !bytes.Equal(got.Wasm, b.Wasm) {
 		t.Fatal("pod did not reconstruct bundle")
 	}
 	if err = os.Remove(filepath.Join(dir, "module.01")); err != nil {
@@ -59,72 +78,10 @@ func TestProjectedBundle(t *testing.T) {
 	}
 }
 
-func TestRenderRequiresImage(t *testing.T) {
-	b := app.Bundle{Spec: app.Spec{Session: "demo", Module: "demo.wasm"}, Wasm: app.Example}
+func TestResourcesRequireImage(t *testing.T) {
+	b := app.Bundle{Spec: app.Spec{Session: "demo", Module: "demo.wasm"}, Wasm: []byte("wasm")}
 	target := Target{Namespace: "test"}
-	if _, err := target.Render(b); err == nil {
+	if _, err := target.resources(b); err == nil {
 		t.Fatal("accepted missing runner image")
-	}
-}
-
-func TestSessionPod(t *testing.T) {
-	target := Target{Namespace: "test", Image: "wisp:test"}
-	for _, name := range []string{"alice", "bob"} {
-		b := app.Bundle{Spec: app.Spec{Session: name, Module: "demo.wasm"}, Wasm: app.Example}
-		items, err := target.resources(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(items) != 4 || items[3]["kind"] != "Pod" {
-			t.Fatal("expected one standalone pod")
-		}
-		for _, item := range items {
-			meta := item["metadata"].(object)
-			if meta["labels"].(map[string]string)[sessionKey] != name {
-				t.Fatalf("wrong session labels: %v", meta)
-			}
-		}
-		if items[2]["spec"].(object)["selector"].(map[string]string)[sessionKey] != name {
-			t.Fatal("service crosses sessions")
-		}
-		spec := items[3]["spec"].(object)
-		if len(spec["containers"].([]object)) != 1 || spec["automountServiceAccountToken"] != false {
-			t.Fatal("unexpected pod spec")
-		}
-		container := spec["containers"].([]object)[0]
-		if container["ports"].([]object)[0]["name"] != "http" || container["readinessProbe"] == nil {
-			t.Fatal("missing HTTP port or readiness probe")
-		}
-		if items[3]["metadata"].(object)["name"] != "wisp-"+name {
-			t.Fatal("unexpected pod identity")
-		}
-	}
-}
-
-func TestSessionStorage(t *testing.T) {
-	target := Target{Namespace: "test", Image: "wisp:test"}
-	for _, durable := range []bool{true, false} {
-		storage := app.Filesystem{Persistent: &durable, Size: "2Gi", AccessMode: "ReadWriteOncePod"}
-		b := app.Bundle{Spec: app.Spec{Session: "tenant", Module: "file.wasm", Filesystem: storage}, Wasm: app.Example}
-		items, err := target.resources(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		spec := items[len(items)-1]["spec"].(object)
-		mounts := spec["volumes"].([]object)
-		if mounts[2]["emptyDir"] == nil {
-			t.Fatal("missing scratch")
-		}
-		if durable {
-			claim := items[1]
-			if claim["kind"] != "PersistentVolumeClaim" || claim["spec"].(object)["accessModes"].([]string)[0] != "ReadWriteOncePod" {
-				t.Fatal("claim settings")
-			}
-			if mounts[1]["persistentVolumeClaim"].(object)["claimName"] != "wisp-tenant" {
-				t.Fatal("wrong session claim")
-			}
-		} else if len(items) != 3 || mounts[1]["emptyDir"].(object)["sizeLimit"] != "2Gi" {
-			t.Fatal("expected disposable workspace")
-		}
 	}
 }

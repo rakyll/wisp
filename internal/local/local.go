@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,12 +43,22 @@ func New() (Target, error) {
 }
 
 type state struct {
-	Spec      app.Spec
-	Revision  string
-	BoundPort int
+	Spec       app.Spec
+	Revision   string
+	BoundPorts []int
 }
 
-func (s state) addr() string { return "127.0.0.1:" + strconv.Itoa(s.BoundPort) }
+func (s state) endpoints() []string {
+	out := make([]string, len(s.BoundPorts))
+	for i, p := range s.BoundPorts {
+		out[i] = "http://127.0.0.1:" + strconv.Itoa(p)
+	}
+	return out
+}
+
+func volumeDir(sessionDir string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(sessionDir)), "volumes", filepath.Base(sessionDir))
+}
 
 func read(dir string) (state, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "state.json"))
@@ -63,7 +75,6 @@ func read(dir string) (state, error) {
 	if _, err := strconv.ParseUint(s.Revision, 16, 64); err != nil {
 		return state{}, err
 	}
-	// Older sessions must still be readable for listing, replacement and cleanup.
 	if err := app.Name(s.Spec.Session); err != nil {
 		return state{}, err
 	}
@@ -75,10 +86,10 @@ func save(dir string, s state) error {
 	if err != nil {
 		return err
 	}
-	return write(filepath.Join(dir, "state.json"), data)
+	return writeFileAtomic(filepath.Join(dir, "state.json"), data)
 }
 
-func write(path string, data []byte) error {
+func writeFileAtomic(path string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
@@ -94,9 +105,8 @@ func write(path string, data []byte) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// A process owns the lock for its lifetime. No saved PID is ever signalled.
 func lock(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +117,7 @@ func lock(path string) (*os.File, error) {
 		}
 	}
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	return f, nil
@@ -152,7 +162,7 @@ func start(dir string) error {
 	if err != nil {
 		return err
 	}
-	logs, err := os.OpenFile(filepath.Join(dir, "output.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+	logs, err := os.OpenFile(filepath.Join(dir, "output.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
@@ -167,7 +177,7 @@ func start(dir string) error {
 			_ = w.Close()
 		}
 	}()
-	if err = write(filepath.Join(dir, "run"), nil); err != nil {
+	if err = writeFileAtomic(filepath.Join(dir, "run"), nil); err != nil {
 		return err
 	}
 	cmd := exec.Command(exe, "__local", dir)
@@ -238,14 +248,7 @@ func Serve(ctx context.Context, dir string) (err error) {
 		return err
 	}
 	defer os.RemoveAll(scratch)
-	dataDir := workspace(dir, s.Spec.Filesystem)
-	if !s.Spec.Filesystem.Durable() {
-		if err = os.RemoveAll(dataDir); err != nil {
-			return err
-		}
-		defer os.RemoveAll(dataDir)
-	}
-	if err = engine.Mount(dataDir, scratch); err != nil {
+	if err = engine.Mount(filepath.Join(volumeDir(dir), "workspace"), scratch); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -265,9 +268,9 @@ func Serve(ctx context.Context, dir string) (err error) {
 			}
 		}
 	}()
-	return engine.Run(ctx, "127.0.0.1", s.BoundPort, func(port int) error {
-		if s.BoundPort == 0 {
-			s.BoundPort = port
+	return engine.Run(ctx, "127.0.0.1", s.BoundPorts, func(ports []int) error {
+		if !slices.Equal(s.BoundPorts, ports) {
+			s.BoundPorts = ports
 			if err := save(dir, s); err != nil {
 				return err
 			}
@@ -282,96 +285,54 @@ func Serve(ctx context.Context, dir string) (err error) {
 }
 
 func (t Target) Up(ctx context.Context, b app.Bundle) error {
-	return t.change(ctx, b.Spec.Session, &b, false, false)
-}
-
-func (t Target) Restart(ctx context.Context, name string) error {
-	return t.change(ctx, name, nil, true, false)
-}
-
-func (t Target) Down(ctx context.Context, name string) error {
-	return t.change(ctx, name, nil, false, false)
-}
-
-// Serialize changes, keep the last module until a replacement has started,
-// and restore the last session if binding or startup fails.
-func (t Target) change(ctx context.Context, name string, b *app.Bundle, restart, destroy bool) error {
-	if err := app.Name(name); err != nil {
+	name := b.Spec.Session
+	if err := b.Spec.Validate(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(t.Root, 0700); err != nil {
+	if err := os.MkdirAll(t.Root, 0o700); err != nil {
 		return err
 	}
-	command, err := lock(filepath.Join(t.Root, "."+name+".lock"))
+	cmdLock, err := lock(filepath.Join(t.Root, "."+name+".lock"))
 	if err != nil {
 		return fmt.Errorf("locking %s: %w", name, err)
 	}
-	defer command.Close()
+	defer cmdLock.Close()
+
 	dir := filepath.Join(t.Root, name)
 	previous, err := read(dir)
 	exists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if b == nil && !restart {
-		if exists {
-			if err = stop(ctx, dir); err != nil {
-				return err
-			}
-			if err = os.RemoveAll(dir); err != nil {
-				return err
-			}
-		}
-		if destroy {
-			return dropClaim(dir)
-		}
-		return nil
+	next := state{Spec: b.Spec, Revision: b.Revision(), BoundPorts: slices.Clone(b.Spec.Ports)}
+	if len(b.Spec.Ports) == 0 && len(previous.Spec.Ports) == 0 && len(previous.BoundPorts) == 1 {
+		next.BoundPorts = slices.Clone(previous.BoundPorts)
 	}
-	next := previous
-	if b != nil {
-		next = state{Spec: b.Spec, Revision: b.Revision(), BoundPort: b.Spec.Port}
-		if b.Spec.Port == 0 && previous.Spec.Port == 0 {
-			next.BoundPort = previous.BoundPort
-		}
-	} else if !exists {
-		return fmt.Errorf("no local session %q", name)
-	}
-	if err = next.Spec.Validate(); err != nil {
-		return err
-	}
-	if next.Spec.Filesystem.Durable() {
-		if err = ensureClaim(dir, next.Spec); err != nil {
-			return err
-		}
-	}
-	if err = os.MkdirAll(dir, 0700); err != nil {
+	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	live, err := active(dir)
 	if err != nil {
 		return err
 	}
-	if !restart && previous.Revision == next.Revision && live {
+	if previous.Revision == next.Revision && live {
 		return nil
 	}
 	module := filepath.Join(dir, next.Revision+".wasm")
-	if b != nil {
-		if err = write(module, b.Wasm); err != nil {
-			return err
-		}
+	if err = writeFileAtomic(module, b.Wasm); err != nil {
+		return err
 	}
 	if err = stop(ctx, dir); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, "state.json")
 	err = save(dir, next)
 	if err == nil {
 		err = start(dir)
 	}
 	if err != nil {
 		if !exists {
-			os.Remove(path)
-			os.Remove(module)
+			_ = os.Remove(filepath.Join(dir, "state.json"))
+			_ = os.Remove(module)
 			return err
 		}
 		if restore := save(dir, previous); restore != nil {
@@ -383,9 +344,68 @@ func (t Target) change(ctx context.Context, name string, b *app.Bundle, restart,
 		return err
 	}
 	if exists && previous.Revision != next.Revision {
-		os.Remove(filepath.Join(dir, previous.Revision+".wasm"))
+		_ = os.Remove(filepath.Join(dir, previous.Revision+".wasm"))
 	}
 	return nil
+}
+
+func (t Target) Down(ctx context.Context, name string) error {
+	return t.remove(ctx, name, false)
+}
+
+func (t Target) Destroy(ctx context.Context, name string) error {
+	return t.remove(ctx, name, true)
+}
+
+func (t Target) remove(ctx context.Context, name string, purge bool) error {
+	if err := app.Name(name); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(t.Root, 0o700); err != nil {
+		return err
+	}
+	cmdLock, err := lock(filepath.Join(t.Root, "."+name+".lock"))
+	if err != nil {
+		return fmt.Errorf("locking %s: %w", name, err)
+	}
+	defer cmdLock.Close()
+
+	dir := filepath.Join(t.Root, name)
+	if _, err := read(dir); err == nil {
+		if err = stop(ctx, dir); err != nil {
+			return err
+		}
+		if err = os.RemoveAll(dir); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if purge {
+		return os.RemoveAll(volumeDir(dir))
+	}
+	return nil
+}
+
+func (t Target) Get(_ context.Context, name, p string, out io.Writer) error {
+	if err := app.Name(name); err != nil {
+		return err
+	}
+	ws := filepath.Join(volumeDir(filepath.Join(t.Root, name)), "workspace")
+	if _, err := os.Stat(ws); errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("no workspace for session %q", name)
+	} else if err != nil {
+		return err
+	}
+	return app.Pack(ws, p, out)
+}
+
+func (t Target) Put(_ context.Context, name, p string, in io.Reader, emptyOnly bool) error {
+	if err := app.Name(name); err != nil {
+		return err
+	}
+	ws := filepath.Join(volumeDir(filepath.Join(t.Root, name)), "workspace")
+	return app.Unpack(ws, p, in, emptyOnly)
 }
 
 func (t Target) List(ctx context.Context) ([]app.Status, error) {
@@ -413,10 +433,10 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 		if err != nil {
 			return nil, err
 		}
-		item := app.Status{Session: s.Spec.Session, State: "stopped", Revision: s.Revision, Endpoint: "-"}
+		item := app.Status{Session: s.Spec.Session, State: "stopped", Revision: s.Revision}
 		if live {
 			item.State = "ready"
-			item.Endpoint = "http://" + s.addr()
+			item.Endpoints = s.endpoints()
 		}
 		items = append(items, item)
 	}
@@ -424,6 +444,9 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 }
 
 func (t Target) Logs(ctx context.Context, name string, n int, follow bool) error {
+	if err := app.Name(name); err != nil {
+		return err
+	}
 	args := []string{"-n", strconv.Itoa(n)}
 	if follow {
 		args = append(args, "-f")
@@ -433,10 +456,12 @@ func (t Target) Logs(ctx context.Context, name string, n int, follow bool) error
 	return cmd.Run()
 }
 
-func (t Target) Wait(ctx context.Context, name string) error {
+func (t Target) Wait(_ context.Context, name string) error {
+	if err := app.Name(name); err != nil {
+		return err
+	}
 	dir := filepath.Join(t.Root, name)
-	_, err := read(dir)
-	if err != nil {
+	if _, err := read(dir); err != nil {
 		return err
 	}
 	live, err := active(dir)
@@ -444,7 +469,7 @@ func (t Target) Wait(ctx context.Context, name string) error {
 		return err
 	}
 	if !live {
-		return fmt.Errorf("%s is stopped, run wisp restart %s", name, name)
+		return fmt.Errorf("%s is stopped, run wisp up %s", name, name)
 	}
 	return nil
 }

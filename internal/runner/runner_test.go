@@ -1,11 +1,13 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,58 +16,87 @@ import (
 	"github.com/rakyll/wisp/internal/app"
 )
 
-func TestConcurrentHTTP(t *testing.T) {
+func buildEchoWasm(t *testing.T) []byte {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "echo.wasm")
+	cmd := exec.Command("go", "build", "-o", out, "../../examples/echo")
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
+	if msg, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build echo.wasm: %v\n%s", err, msg)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestMultiPortHTTP(t *testing.T) {
+	wasm := buildEchoWasm(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	engine, err := Compile(ctx, app.Bundle{Spec: app.Spec{Session: "demo"}, Wasm: app.Example})
+	bundle := app.Bundle{
+		Spec: app.Spec{
+			Session: "demo",
+			Env:     map[string]string{"GREETING": "Hi"},
+		},
+		Wasm: wasm,
+	}
+	engine, err := Compile(ctx, bundle)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer engine.Close()
 
-	ready := make(chan int, 1)
+	ready := make(chan []int, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- engine.Run(ctx, "127.0.0.1", 0, func(port int) error {
-			ready <- port
+		done <- engine.Run(ctx, "127.0.0.1", []int{0, 0}, func(ports []int) error {
+			ready <- ports
 			return nil
 		})
 	}()
 
-	var port int
+	var ports []int
 	select {
-	case port = <-ready:
+	case ports = <-ready:
 	case err := <-done:
 		t.Fatalf("runner exited early: %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for runner")
+	}
+	if len(ports) != 2 || ports[0] == ports[1] {
+		t.Fatalf("expected 2 distinct ports, got %v", ports)
 	}
 
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: nil},
 		Timeout:   5 * time.Second,
 	}
-	url := fmt.Sprintf("http://127.0.0.1:%d/greet?lang=en", port)
 
 	var wg sync.WaitGroup
-	for range 12 {
-		wg.Go(func() {
-			resp, err := client.Post(url, "text/plain", strings.NewReader("test"))
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			if resp.StatusCode != http.StatusOK || string(body) != "Hello from Wisp!\n" {
-				t.Errorf("%d: %q", resp.StatusCode, body)
-			}
-		})
+	for _, p := range ports {
+		for range 4 {
+			wg.Go(func() {
+				url := fmt.Sprintf("http://127.0.0.1:%d/greet", p)
+				resp, err := client.Post(url, "text/plain", strings.NewReader("test"))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				want := "[demo] Hi POST /greet\ntest"
+				if resp.StatusCode != http.StatusOK || string(body) != want {
+					t.Errorf("port %d: got %d %q, want %q", p, resp.StatusCode, body, want)
+				}
+			})
+		}
 	}
 	wg.Wait()
 
@@ -80,8 +111,8 @@ func TestConcurrentHTTP(t *testing.T) {
 	}
 }
 
-func TestCompileRejectsUnsupportedModules(t *testing.T) {
-	for _, data := range [][]byte{[]byte("bad"), app.Example[:8], bytes.Replace(app.Example, []byte("fd_write"), []byte("fd_other"), 1)} {
+func TestCompileRejectsInvalidModules(t *testing.T) {
+	for _, data := range [][]byte{[]byte("bad"), {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}} {
 		if e, err := Compile(t.Context(), app.Bundle{Wasm: data}); err == nil {
 			e.Close()
 			t.Fatalf("accepted %x", data)

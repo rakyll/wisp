@@ -18,14 +18,11 @@ import (
 type object = map[string]any
 
 const (
-	managed     = "app.kubernetes.io/managed-by"
-	sessionKey  = "wisp.sh/session"
-	parts       = "wisp.sh/parts"
-	revision    = "wisp.sh/revision"
-	port        = "wisp.sh/port"
-	mount       = "/bundle"
-	durableKey  = "wisp.sh/persistent"
-	capacityKey = "wisp.sh/size"
+	managed    = "app.kubernetes.io/managed-by"
+	sessionKey = "wisp.sh/session"
+	revision   = "wisp.sh/revision"
+	portsKey   = "wisp.sh/ports"
+	mount      = "/bundle"
 )
 
 func resource(name string) string { return "wisp-" + name }
@@ -50,15 +47,28 @@ func chunkName(session, rev string, i int) string {
 	return fmt.Sprintf("%s-%s-%02d", resource(session), rev, i)
 }
 
-func podPort(p int) int {
-	if p == 0 {
-		return 7183
+func podPorts(ports []int) []int {
+	if len(ports) == 0 {
+		return []int{7183}
 	}
-	return p
+	return ports
 }
 
-// Immutable chunks let a session restart from its saved code without the
-// original build directory. Each session has a single, stable Pod name.
+func portName(i int) string {
+	if i == 0 {
+		return "http"
+	}
+	return fmt.Sprintf("http-%d", i)
+}
+
+func formatPorts(ports []int) string {
+	parts := make([]string, len(ports))
+	for i, p := range ports {
+		parts[i] = strconv.Itoa(p)
+	}
+	return strings.Join(parts, ",")
+}
+
 func (t Target) resources(b app.Bundle) ([]object, error) {
 	if t.Image == "" || strings.ContainsAny(t.Image, " \t\r\n") {
 		return nil, errors.New("provide the Wisp runner image with --image or WISP_IMAGE")
@@ -90,21 +100,21 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 			"binaryData": data,
 		})
 	}
-	p := podPort(s.Port)
-	storage := s.Filesystem
-	pod := t.sessionPod(s.Session, rev, p, len(items), storage.Durable(), storage.Capacity())
-	if storage.Durable() {
-		meta := t.meta(s.Session, resource(s.Session))
-		meta["annotations"] = object{capacityKey: storage.Capacity()}
-		items = append(items, object{
-			"apiVersion": "v1",
-			"kind":       "PersistentVolumeClaim",
-			"metadata":   meta,
-			"spec": object{
-				"accessModes": []string{storage.Mode()},
-				"resources":   object{"requests": object{"storage": storage.Capacity()}},
-			},
-		})
+	ports := podPorts(s.Ports)
+	pod := t.sessionPod(s.Session, rev, ports, len(items))
+	items = append(items, object{
+		"apiVersion": "v1",
+		"kind":       "PersistentVolumeClaim",
+		"metadata":   t.meta(s.Session, resource(s.Session)),
+		"spec": object{
+			"accessModes": []string{"ReadWriteOnce"},
+			"resources":   object{"requests": object{"storage": "1Gi"}},
+		},
+	})
+	svcPorts := make([]object, len(ports))
+	for i, p := range ports {
+		name := portName(i)
+		svcPorts[i] = object{"name": name, "port": p, "targetPort": name}
 	}
 	items = append(items, object{
 		"apiVersion": "v1",
@@ -112,26 +122,26 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 		"metadata":   t.meta(s.Session, resource(s.Session)),
 		"spec": object{
 			"selector": labels(s.Session),
-			"ports":    []object{{"name": "http", "port": p, "targetPort": "http"}},
+			"ports":    svcPorts,
 		},
 	})
 	return append(items, pod), nil
 }
 
-func (t Target) sessionPod(session, rev string, p, count int, durable bool, size string) object {
-	sources := make([]object, count)
+func (t Target) sessionPod(session, rev string, ports []int, chunks int) object {
+	sources := make([]object, chunks)
 	for i := range sources {
 		sources[i] = object{"configMap": object{"name": chunkName(session, rev, i)}}
 	}
-	work := object{"name": "workspace", "emptyDir": object{"sizeLimit": size}}
-	if durable {
-		work = object{"name": "workspace", "persistentVolumeClaim": object{"claimName": resource(session)}}
+	containerPorts := make([]object, len(ports))
+	for i, p := range ports {
+		containerPorts[i] = object{"name": portName(i), "containerPort": p}
 	}
 	container := object{
 		"name":  "runner",
 		"image": t.Image,
 		"args":  []string{"__pod", mount, rev},
-		"ports": []object{{"name": "http", "containerPort": p}},
+		"ports": containerPorts,
 		"readinessProbe": object{
 			"tcpSocket":     object{"port": "http"},
 			"periodSeconds": 2,
@@ -151,11 +161,8 @@ func (t Target) sessionPod(session, rev string, p, count int, durable bool, size
 	}
 	meta := t.meta(session, resource(session))
 	meta["annotations"] = object{
-		revision:    rev,
-		port:        strconv.Itoa(p),
-		parts:       strconv.Itoa(count),
-		durableKey:  strconv.FormatBool(durable),
-		capacityKey: size,
+		revision: rev,
+		portsKey: formatPorts(ports),
 	}
 	return object{
 		"apiVersion": "v1",
@@ -171,19 +178,11 @@ func (t Target) sessionPod(session, rev string, p, count int, durable bool, size
 			"containers": []object{container},
 			"volumes": []object{
 				{"name": "bundle", "projected": object{"sources": sources}},
-				work,
+				{"name": "workspace", "persistentVolumeClaim": object{"claimName": resource(session)}},
 				{"name": "scratch", "emptyDir": object{"sizeLimit": "64Mi"}},
 			},
 		},
 	}
-}
-
-func (t Target) Render(b app.Bundle) ([]byte, error) {
-	items, err := t.resources(b)
-	if err != nil {
-		return nil, err
-	}
-	return encodeList(items)
 }
 
 func encodeList(items []object) ([]byte, error) {
@@ -235,5 +234,18 @@ func Serve(ctx context.Context, dir, expected string) error {
 	if err = engine.Mount("/data/workspace", "/tmp"); err != nil {
 		return err
 	}
-	return engine.Run(ctx, "", podPort(b.Spec.Port), nil)
+	return engine.Run(ctx, "", podPorts(b.Spec.Ports), nil)
+}
+
+func PodCopy(op, name string) error {
+	switch op {
+	case "get":
+		return app.Pack("/data/workspace", name, os.Stdout)
+	case "put":
+		return app.Unpack("/data/workspace", name, os.Stdin, false)
+	case "seed":
+		return app.Unpack("/data/workspace", name, os.Stdin, true)
+	default:
+		return fmt.Errorf("unknown copy operation %q", op)
+	}
 }

@@ -1,4 +1,4 @@
-// Command wisp runs isolated HTTP sessions with WASI modules locally or on Kubernetes.
+// Command wisp runs isolated WASI HTTP server sessions locally or on Kubernetes.
 package main
 
 import (
@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -35,8 +38,8 @@ func main() {
 }
 
 func execute(ctx context.Context, args []string) error {
-	if len(args) == 3 && args[0] == "__files" {
-		return kube.PodFiles(args[1], args[2])
+	if len(args) == 3 && args[0] == "__copy" {
+		return kube.PodCopy(args[1], args[2])
 	}
 	if len(args) == 2 && args[0] == "__local" {
 		return local.Serve(ctx, args[1])
@@ -51,7 +54,6 @@ func execute(ctx context.Context, args []string) error {
 
 type options struct {
 	file, target string
-	override     string
 	k            kube.Target
 }
 
@@ -76,7 +78,7 @@ func (o *options) backend() (app.Target, error) {
 	}
 }
 
-func (o *options) name(args []string) (string, error) {
+func (o *options) sessionName(args []string) (string, error) {
 	if len(args) > 0 {
 		if err := app.Name(args[0]); err != nil {
 			return "", err
@@ -90,13 +92,16 @@ func (o *options) name(args []string) (string, error) {
 	return s.Session, nil
 }
 
-func (o *options) bundle(ctx context.Context) (app.Bundle, error) {
+func (o *options) bundle(ctx context.Context, override string) (app.Bundle, error) {
 	b, err := app.Load(o.file)
 	if err != nil {
 		return app.Bundle{}, err
 	}
-	if o.override != "" {
-		b.Spec.Session = o.override
+	if override != "" {
+		if err := app.Name(override); err != nil {
+			return app.Bundle{}, err
+		}
+		b.Spec.Session = override
 	}
 	e, err := runner.Compile(ctx, b)
 	if err != nil {
@@ -110,17 +115,11 @@ func cli() *cobra.Command {
 	o := &options{}
 	root := &cobra.Command{
 		Use:   "wisp",
-		Short: "Run isolated HTTP sessions with WASI modules locally or on Kubernetes",
-		Long:  "Run isolated HTTP sessions with WASI modules locally or on Kubernetes.\nEach named session runs one module. Omit SESSION to use the manifest default.",
-		Example: `  wisp init hello
-  wisp up
+		Short: "Run isolated WASI HTTP servers locally or on Kubernetes",
+		Example: `  wisp up -F examples/echo/wisp.yaml
   wisp ps
-  wisp restart
-  wisp logs -f
-  wisp down
-
-  wisp up --target kube --image registry.example.com/wisp:v1 --wait
-  wisp ps --target kube`,
+  wisp logs echo -f
+  wisp down echo`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -129,173 +128,250 @@ func cli() *cobra.Command {
 	flags.StringVarP(&o.target, "target", "t", env("WISP_TARGET", "local"), "local or kube (WISP_TARGET)")
 	flags.StringVarP(&o.k.Namespace, "namespace", "n", env("WISP_NAMESPACE", "default"), "Kubernetes namespace (WISP_NAMESPACE)")
 	flags.StringVar(&o.k.Context, "context", os.Getenv("WISP_CONTEXT"), "kubectl context (WISP_CONTEXT)")
-	flags.StringVar(&o.k.Image, "image", os.Getenv("WISP_IMAGE"), "runner image for kube up and render (WISP_IMAGE)")
+	flags.StringVar(&o.k.Image, "image", os.Getenv("WISP_IMAGE"), "runner image for kube (WISP_IMAGE)")
 
-	add := func(use, description string, args cobra.PositionalArgs, run func(context.Context, []string) error) *cobra.Command {
-		cmd := &cobra.Command{
-			Use:   use,
-			Short: description,
-			Args:  args,
-			RunE:  func(cmd *cobra.Command, a []string) error { return run(cmd.Context(), a) },
-		}
-		root.AddCommand(cmd)
-		return cmd
-	}
-	add("init [SESSION]", "Create a runnable manifest and hello.wasm", cobra.MaximumNArgs(1), func(ctx context.Context, a []string) error {
-		name := "hello"
-		if len(a) > 0 {
-			name = a[0]
-		}
-		if err := app.Init(o.file, name); err != nil {
-			return err
-		}
-		fmt.Printf("Created %s and hello.wasm\n", o.file)
-		return nil
-	})
-	sessionArg := func(cmd *cobra.Command, a []string) error {
-		if err := cobra.MaximumNArgs(1)(cmd, a); err != nil {
-			return err
-		}
-		if len(a) == 1 {
-			o.override = a[0]
-			return app.Name(o.override)
-		}
-		return nil
-	}
-	add("validate [SESSION]", "Validate the manifest and compile the module offline", sessionArg, func(ctx context.Context, a []string) error {
-		b, err := o.bundle(ctx)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("%s  %d bytes  %s\n", b.Spec.Session, len(b.Wasm), b.Revision())
-		return nil
-	})
-	add("render [SESSION]", "Print the Kubernetes resources as JSON, offline", sessionArg, func(ctx context.Context, a []string) error {
-		b, err := o.bundle(ctx)
-		if err != nil {
-			return err
-		}
-		data, err := o.k.Render(b)
-		if err != nil {
-			return err
-		}
-		fmt.Println(string(data))
-		return nil
-	})
-	var wait, watch bool
-	up := add("up [SESSION]", "Start or update a session from the manifest", sessionArg, func(ctx context.Context, a []string) error {
-		t, err := o.backend()
-		if err != nil {
-			return err
-		}
-		apply := func(b app.Bundle) error {
-			if err := t.Up(ctx, b); err != nil {
+	root.AddCommand(&cobra.Command{
+		Use:   "validate [SESSION]",
+		Short: "Validate the manifest and compile the module offline",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var override string
+			if len(args) == 1 {
+				override = args[0]
+			}
+			b, err := o.bundle(cmd.Context(), override)
+			if err != nil {
 				return err
 			}
-			fmt.Printf("%s/%s applied  %s\n", o.target, b.Spec.Session, b.Revision())
-			if wait {
-				return waitReady(ctx, t, b.Spec.Session)
-			}
+			fmt.Printf("%s  %d bytes  %s\n", b.Spec.Session, len(b.Wasm), b.Revision())
 			return nil
-		}
-		if watch {
-			return o.watch(ctx, time.Second, apply)
-		}
-		b, err := o.bundle(ctx)
-		if err != nil {
-			return err
-		}
-		return apply(b)
+		},
 	})
-	up.Flags().BoolVar(&watch, "watch", false, "reapply on manifest or module changes")
-	up.Flags().BoolVar(&wait, "wait", false, "wait up to 2 minutes for readiness")
-	var format string
-	ps := add("ps", "List sessions and endpoints", cobra.NoArgs, func(ctx context.Context, a []string) error {
-		t, err := o.backend()
-		if err != nil {
-			return err
-		}
-		items, err := t.List(ctx)
-		if err != nil {
-			return err
-		}
-		slices.SortFunc(items, func(a, b app.Status) int {
-			return cmp.Compare(a.Session, b.Session)
-		})
-		if format == "json" {
-			return json.NewEncoder(os.Stdout).Encode(items)
-		}
-		if format != "table" {
-			return errors.New("output must be table or json")
-		}
-		w := tabwriter.NewWriter(os.Stdout, 0, 4, 3, ' ', 0)
-		if _, err := fmt.Fprintln(w, "SESSION\tSTATE\tENDPOINT\tREVISION"); err != nil {
-			return err
-		}
-		for _, s := range items {
-			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Session, s.State, s.Endpoint, s.Revision); err != nil {
-				return err
-			}
-		}
-		return w.Flush()
-	})
-	ps.Aliases = []string{"list", "status"}
-	ps.Flags().StringVarP(&format, "output", "o", "table", "table or json")
 
-	type operation func(context.Context, app.Target, string) error
-	named := func(use, short string, fn operation) *cobra.Command {
-		return add(use+" [SESSION]", short, cobra.MaximumNArgs(1), func(ctx context.Context, a []string) error {
+	var wait bool
+	up := &cobra.Command{
+		Use:   "up [SESSION]",
+		Short: "Start or update a session from the manifest",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			t, err := o.backend()
 			if err != nil {
 				return err
 			}
-			name, err := o.name(a)
+			var override string
+			if len(args) == 1 {
+				override = args[0]
+			}
+			b, err := o.bundle(cmd.Context(), override)
 			if err != nil {
 				return err
 			}
-			return fn(ctx, t, name)
-		})
+			if err := t.Up(cmd.Context(), b); err != nil {
+				return err
+			}
+			fmt.Printf("%s/%s applied  %s\n", o.target, b.Spec.Session, b.Revision())
+			if wait {
+				return waitReady(cmd.Context(), t, b.Spec.Session)
+			}
+			return nil
+		},
 	}
-	named("restart", "Restart the deployed revision", func(ctx context.Context, t app.Target, name string) error {
-		if err := t.Restart(ctx, name); err != nil {
-			return err
-		}
-		fmt.Printf("%s/%s restart requested\n", o.target, name)
-		return nil
+	up.Flags().BoolVar(&wait, "wait", false, "wait up to 2 minutes for readiness")
+	root.AddCommand(up)
+
+	root.AddCommand(&cobra.Command{
+		Use:   "wait [SESSION]",
+		Short: "Wait up to 2 minutes for readiness",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			name, err := o.sessionName(args)
+			if err != nil {
+				return err
+			}
+			return waitReady(cmd.Context(), t, name)
+		},
 	})
-	named("down", "Stop the session and keep its persistent workspace", func(ctx context.Context, t app.Target, name string) error {
-		if err := t.Down(ctx, name); err != nil {
-			return err
-		}
-		fmt.Printf("%s/%s stopped\n", o.target, name)
-		return nil
-	})
-	add("destroy SESSION", "Delete the session and its workspace permanently", cobra.ExactArgs(1), func(ctx context.Context, a []string) error {
-		if err := app.Name(a[0]); err != nil {
-			return err
-		}
-		t, err := o.backend()
-		if err != nil {
-			return err
-		}
-		if err = t.Destroy(ctx, a[0]); err != nil {
-			return err
-		}
-		fmt.Printf("%s/%s destroyed\n", o.target, a[0])
-		return nil
-	})
-	named("wait", "Wait up to 2 minutes for readiness", waitReady)
+
+	var format string
+	ps := &cobra.Command{
+		Use:     "ps",
+		Aliases: []string{"list", "status"},
+		Short:   "List sessions and endpoints",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			items, err := t.List(cmd.Context())
+			if err != nil {
+				return err
+			}
+			slices.SortFunc(items, func(a, b app.Status) int {
+				return cmp.Compare(a.Session, b.Session)
+			})
+			if format == "json" {
+				return json.NewEncoder(os.Stdout).Encode(items)
+			}
+			if format != "table" {
+				return errors.New("output must be table or json")
+			}
+			w := tabwriter.NewWriter(os.Stdout, 0, 4, 3, ' ', 0)
+			if _, err := fmt.Fprintln(w, "SESSION\tSTATE\tENDPOINTS\tREVISION"); err != nil {
+				return err
+			}
+			for _, s := range items {
+				ep := "-"
+				if len(s.Endpoints) > 0 {
+					ep = strings.Join(s.Endpoints, ",")
+				}
+				if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Session, s.State, ep, s.Revision); err != nil {
+					return err
+				}
+			}
+			return w.Flush()
+		},
+	}
+	ps.Flags().StringVarP(&format, "output", "o", "table", "table or json")
+	root.AddCommand(ps)
+
 	var tail int
 	var follow bool
-	logs := named("logs", "Read session output", func(ctx context.Context, t app.Target, name string) error {
-		if tail < 0 {
-			return errors.New("tail must be nonnegative")
-		}
-		return t.Logs(ctx, name, tail, follow)
-	})
-	logs.Flags().IntVar(&tail, "tail", 100, "lines to show per runner")
+	logs := &cobra.Command{
+		Use:   "logs [SESSION]",
+		Short: "Read session logs",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if tail < 0 {
+				return errors.New("tail must be nonnegative")
+			}
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			name, err := o.sessionName(args)
+			if err != nil {
+				return err
+			}
+			return t.Logs(cmd.Context(), name, tail, follow)
+		},
+	}
+	logs.Flags().IntVar(&tail, "tail", 100, "lines to show")
 	logs.Flags().BoolVarP(&follow, "follow", "f", false, "stream new lines")
-	o.fileCommands(root)
+	root.AddCommand(logs)
+
+	root.AddCommand(&cobra.Command{
+		Use:   "down [SESSION]",
+		Short: "Stop a session and keep its workspace",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			name, err := o.sessionName(args)
+			if err != nil {
+				return err
+			}
+			if err := t.Down(cmd.Context(), name); err != nil {
+				return err
+			}
+			fmt.Printf("%s/%s stopped\n", o.target, name)
+			return nil
+		},
+	})
+
+	root.AddCommand(&cobra.Command{
+		Use:   "destroy SESSION",
+		Short: "Stop a session and permanently delete its workspace",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := app.Name(args[0]); err != nil {
+				return err
+			}
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			if err := t.Destroy(cmd.Context(), args[0]); err != nil {
+				return err
+			}
+			fmt.Printf("%s/%s destroyed\n", o.target, args[0])
+			return nil
+		},
+	})
+
+	root.AddCommand(&cobra.Command{
+		Use:   "snapshot SESSION [FILE]",
+		Short: "Save a session workspace to a tar archive",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := app.Name(args[0]); err != nil {
+				return err
+			}
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			dest := args[0] + ".tar"
+			if len(args) == 2 {
+				dest = args[1]
+			}
+			f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err != nil {
+				return err
+			}
+			err = t.Get(cmd.Context(), args[0], ".", f)
+			if closeErr := f.Close(); err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				_ = os.Remove(dest)
+				return err
+			}
+			fmt.Println(dest)
+			return nil
+		},
+	})
+
+	root.AddCommand(&cobra.Command{
+		Use:   "restore FILE SESSION",
+		Short: "Restore a tar snapshot into an empty session workspace",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := app.Name(args[1]); err != nil {
+				return err
+			}
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			f, err := os.Open(args[0])
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			return t.Put(cmd.Context(), args[1], ".", f, true)
+		},
+	})
+
+	root.AddCommand(&cobra.Command{
+		Use:   "cp SOURCE DEST",
+		Short: "Copy files or directories between this machine and SESSION:/workspace",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			return copyFiles(cmd.Context(), t, args[0], args[1])
+		},
+	})
+
 	return root
 }
 
@@ -307,4 +383,60 @@ func waitReady(ctx context.Context, t app.Target, name string) error {
 	}
 	fmt.Printf("%s ready\n", name)
 	return nil
+}
+
+func remotePath(arg string) (string, string, error) {
+	session, p, ok := strings.Cut(arg, ":")
+	if !ok || (p != "/workspace" && !strings.HasPrefix(p, "/workspace/")) {
+		return "", "", fmt.Errorf("expected SESSION:/workspace/path, got %q", arg)
+	}
+	if err := app.Name(session); err != nil {
+		return "", "", err
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(p, "/workspace"), "/"), "/")
+	if name == "" {
+		name = "."
+	}
+	if !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00") {
+		return "", "", fmt.Errorf("invalid workspace path %q", p)
+	}
+	return session, name, nil
+}
+
+func copyFiles(ctx context.Context, t app.Target, src, dest string) error {
+	upload := strings.Contains(dest, ":")
+	if upload == strings.Contains(src, ":") {
+		return errors.New("specify one local path and one SESSION:/workspace/path")
+	}
+	localPath, ref := dest, src
+	if upload {
+		localPath, ref = src, dest
+	}
+	session, p, err := remotePath(ref)
+	if err != nil {
+		return err
+	}
+	r, w := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		if upload {
+			err = app.PackLocal(localPath, w)
+		} else {
+			err = t.Get(ctx, session, p, w)
+		}
+		w.CloseWithError(err)
+		done <- err
+	}()
+	if upload {
+		err = t.Put(ctx, session, p, r, false)
+	} else {
+		err = app.UnpackLocal(localPath, r)
+	}
+	r.CloseWithError(err)
+	sourceErr := <-done
+	if err != nil {
+		return err
+	}
+	return sourceErr
 }

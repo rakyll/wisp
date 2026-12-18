@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -40,11 +41,11 @@ type metadata struct {
 	Name                string
 	Labels, Annotations map[string]string
 }
+
 type pod struct {
 	Metadata metadata
 	Spec     struct {
-		Containers  []struct{ Name, Image string }
-		AccessModes []string
+		Containers []struct{ Name, Image string }
 	}
 	Status struct {
 		Phase      string
@@ -89,17 +90,22 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 		if session == "" || m.Name != resource(session) {
 			continue
 		}
+		var endpoints []string
+		for port := range strings.SplitSeq(m.Annotations[portsKey], ",") {
+			if port != "" {
+				endpoints = append(endpoints, "http://"+m.Name+"."+t.Namespace+".svc:"+port)
+			}
+		}
 		items = append(items, app.Status{
-			Session:  session,
-			Revision: m.Annotations[revision],
-			State:    p.state(),
-			Endpoint: "http://" + m.Name + "." + t.Namespace + ".svc:" + m.Annotations[port],
+			Session:   session,
+			Revision:  m.Annotations[revision],
+			State:     p.state(),
+			Endpoints: endpoints,
 		})
 	}
 	return items, nil
 }
 
-// Only manage objects with both the expected name and session labels.
 func (t Target) owned(ctx context.Context, name, typ string) (*pod, error) {
 	if err := app.Name(name); err != nil {
 		return nil, err
@@ -122,30 +128,6 @@ func (t Target) owned(ctx context.Context, name, typ string) (*pod, error) {
 	return &obj, nil
 }
 
-func (t Target) current(ctx context.Context, name string) (*pod, error) {
-	p, err := t.owned(ctx, name, "pod")
-	if err == nil && p == nil {
-		return nil, fmt.Errorf("no session %q in %s", name, t.Namespace)
-	}
-	return p, err
-}
-
-// Wait for the old Pod to terminate before starting its replacement.
-// Kubernetes also enforces uniqueness on the session's fixed Pod name.
-func (t Target) start(ctx context.Context, name string, manifest object, replace bool) error {
-	data, err := json.Marshal(manifest)
-	if err != nil {
-		return err
-	}
-	if replace {
-		if _, err = t.run(ctx, nil, "delete", "pod", "-l", selector(name), "--wait=true", "--timeout=120s"); err != nil {
-			return err
-		}
-	}
-	_, err = t.run(ctx, data, "create", "-f", "-")
-	return err
-}
-
 func (t Target) Up(ctx context.Context, b app.Bundle) error {
 	items, err := t.resources(b)
 	if err != nil {
@@ -159,16 +141,9 @@ func (t Target) Up(ctx context.Context, b app.Bundle) error {
 	if _, err = t.owned(ctx, name, "service"); err != nil {
 		return err
 	}
-	if b.Spec.Filesystem.Durable() {
-		claim, err := t.owned(ctx, name, "pvc")
-		if err != nil {
-			return err
-		}
-		if claim != nil && (claim.Metadata.Annotations[capacityKey] != b.Spec.Filesystem.Capacity() || len(claim.Spec.AccessModes) != 1 || claim.Spec.AccessModes[0] != b.Spec.Filesystem.Mode()) {
-			return fmt.Errorf("session %s already has a different volume size or access mode", name)
-		}
+	if _, err = t.owned(ctx, name, "pvc"); err != nil {
+		return err
 	}
-	// Apply the session's module chunks, storage and Service first.
 	data, err := encodeList(items[:len(items)-1])
 	if err != nil {
 		return err
@@ -176,35 +151,38 @@ func (t Target) Up(ctx context.Context, b app.Bundle) error {
 	if _, err = t.run(ctx, data, "apply", "--server-side", "--field-manager=wisp", "-f", "-"); err != nil {
 		return err
 	}
-	if old != nil && old.Metadata.Annotations[revision] == b.Revision() && old.image() == t.Image && old.Status.Phase != "Failed" && old.Status.Phase != "Succeeded" {
-		return nil
+	unchanged := old != nil &&
+		old.Metadata.Annotations[revision] == b.Revision() &&
+		old.image() == t.Image &&
+		old.Status.Phase != "Failed" &&
+		old.Status.Phase != "Succeeded"
+	if !unchanged {
+		manifest, err := json.Marshal(items[len(items)-1])
+		if err != nil {
+			return err
+		}
+		if old != nil {
+			if _, err = t.run(ctx, nil, "delete", "pod", "-l", selector(name), "--wait=true", "--timeout=120s"); err != nil {
+				return err
+			}
+		}
+		if _, err = t.run(ctx, manifest, "create", "-f", "-"); err != nil {
+			return err
+		}
 	}
-	return t.start(ctx, name, items[len(items)-1], old != nil)
+	return nil
 }
 
-func (t Target) Restart(ctx context.Context, name string) error {
-	p, err := t.current(ctx, name)
+func (t Target) Wait(ctx context.Context, name string) error {
+	p, err := t.owned(ctx, name, "pod")
 	if err != nil {
 		return err
 	}
-	a := p.Metadata.Annotations
-	n, err := strconv.Atoi(a[parts])
-	if err != nil || n < 1 || n > (app.MaxModule+app.ChunkSize-1)/app.ChunkSize {
-		return fmt.Errorf("invalid module chunks for %s", name)
+	if p == nil {
+		return fmt.Errorf("no session %q in %s", name, t.Namespace)
 	}
-	t.Image = p.image()
-	httpPort, err := strconv.Atoi(a[port])
-	if err != nil || httpPort < 1024 || httpPort > 65535 || t.Image == "" || len(a[revision]) != 16 {
-		return fmt.Errorf("invalid session metadata for %s", name)
-	}
-	durable, err := strconv.ParseBool(a[durableKey])
-	if err != nil {
-		return fmt.Errorf("missing storage metadata, run wisp up %s", name)
-	}
-	if _, err = (app.Filesystem{Size: a[capacityKey]}).Bytes(); err != nil {
-		return err
-	}
-	return t.start(ctx, name, t.sessionPod(name, a[revision], httpPort, n, durable, a[capacityKey]), true)
+	_, err = t.run(ctx, nil, "wait", "--for=condition=Ready", "pod/"+resource(name), "--timeout=120s")
+	return err
 }
 
 func (t Target) Down(ctx context.Context, name string) error {
@@ -215,9 +193,57 @@ func (t Target) Down(ctx context.Context, name string) error {
 	return err
 }
 
-func (t Target) Logs(ctx context.Context, name string, n int, follow bool) error {
-	if _, err := t.current(ctx, name); err != nil {
+func (t Target) Destroy(ctx context.Context, name string) error {
+	claim, err := t.owned(ctx, name, "pvc")
+	if err != nil {
 		return err
+	}
+	if err := t.Down(ctx, name); err != nil {
+		return err
+	}
+	if claim != nil {
+		_, err = t.run(ctx, nil, "delete", "pvc", "-l", selector(name), "--field-selector=metadata.name="+resource(name), "--ignore-not-found")
+	}
+	return err
+}
+
+func (t Target) Get(ctx context.Context, name, p string, out io.Writer) error {
+	podObj, err := t.owned(ctx, name, "pod")
+	if err != nil {
+		return err
+	}
+	if podObj == nil {
+		return fmt.Errorf("no session %q in %s", name, t.Namespace)
+	}
+	cmd := t.command(ctx, "exec", "pod/"+resource(name), "-c", "runner", "--", "/wisp", "__copy", "get", p)
+	cmd.Stdout, cmd.Stderr = out, os.Stderr
+	return cmd.Run()
+}
+
+func (t Target) Put(ctx context.Context, name, p string, in io.Reader, emptyOnly bool) error {
+	podObj, err := t.owned(ctx, name, "pod")
+	if err != nil {
+		return err
+	}
+	if podObj == nil {
+		return fmt.Errorf("no session %q in %s", name, t.Namespace)
+	}
+	op := "put"
+	if emptyOnly {
+		op = "seed"
+	}
+	cmd := t.command(ctx, "exec", "-i", "pod/"+resource(name), "-c", "runner", "--", "/wisp", "__copy", op, p)
+	cmd.Stdin, cmd.Stderr = in, os.Stderr
+	return cmd.Run()
+}
+
+func (t Target) Logs(ctx context.Context, name string, n int, follow bool) error {
+	p, err := t.owned(ctx, name, "pod")
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		return fmt.Errorf("no session %q in %s", name, t.Namespace)
 	}
 	args := []string{"logs", "pod/" + resource(name), "-c", "runner", "--tail=" + strconv.Itoa(n)}
 	if follow {
@@ -226,12 +252,4 @@ func (t Target) Logs(ctx context.Context, name string, n int, follow bool) error
 	cmd := t.command(ctx, args...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
-}
-
-func (t Target) Wait(ctx context.Context, name string) error {
-	if _, err := t.current(ctx, name); err != nil {
-		return err
-	}
-	_, err := t.run(ctx, nil, "wait", "--for=condition=Ready", "pod/"+resource(name), "--timeout=120s")
-	return err
 }

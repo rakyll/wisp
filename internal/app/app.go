@@ -1,4 +1,4 @@
-// Package app defines the portable workload format and target contract.
+// Package app defines the portable workload manifest and target contract.
 package app
 
 import (
@@ -16,16 +16,17 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const MaxModule = 32 << 20
-const ChunkSize = 768 << 10
+const (
+	MaxModule = 32 << 20
+	ChunkSize = 768 << 10
+	MaxPorts  = 16
+)
 
 type Spec struct {
-	Filesystem Filesystem        `json:"filesystem" yaml:"filesystem"`
-	Session    string            `json:"session" yaml:"session"`
-	Module     string            `json:"module" yaml:"module"`
-	Port       int               `json:"port" yaml:"port"`
-	Args       []string          `json:"args,omitempty" yaml:"args"`
-	Env        map[string]string `json:"env,omitempty" yaml:"env"`
+	Session string            `json:"session" yaml:"session"`
+	Module  string            `json:"module" yaml:"module"`
+	Ports   []int             `json:"ports,omitempty" yaml:"ports"`
+	Env     map[string]string `json:"env,omitempty" yaml:"env"`
 }
 
 type Bundle struct {
@@ -41,8 +42,10 @@ func (b Bundle) Revision() string {
 	return fmt.Sprintf("%x", h.Sum(nil))[:16]
 }
 
-var namePattern = regexp.MustCompile("^[a-z]([a-z0-9-]*[a-z0-9])?$")
-var envPattern = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$")
+var (
+	namePattern = regexp.MustCompile("^[a-z]([a-z0-9-]*[a-z0-9])?$")
+	envPattern  = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$")
+)
 
 func Name(name string) error {
 	if len(name) > 36 || !namePattern.MatchString(name) {
@@ -55,23 +58,25 @@ func (s Spec) Validate() error {
 	if err := Name(s.Session); err != nil {
 		return err
 	}
-	if err := s.Filesystem.validate(); err != nil {
-		return err
-	}
 	if s.Module == "" {
 		return errors.New("module path is required")
 	}
-	if s.Port != 0 && (s.Port < 1024 || s.Port > 65535) {
-		return errors.New("port must be zero or between 1024 and 65535")
+	if len(s.Ports) > MaxPorts {
+		return fmt.Errorf("at most %d ports are supported", MaxPorts)
+	}
+	seen := make(map[int]struct{}, len(s.Ports))
+	for _, p := range s.Ports {
+		if p < 1024 || p > 65535 {
+			return fmt.Errorf("port %d must be between 1024 and 65535", p)
+		}
+		if _, dup := seen[p]; dup {
+			return fmt.Errorf("duplicate port %d", p)
+		}
+		seen[p] = struct{}{}
 	}
 	for k, v := range s.Env {
 		if !envPattern.MatchString(k) || strings.ContainsRune(v, 0) || strings.HasPrefix(k, "WISP_") {
 			return fmt.Errorf("invalid environment entry %q (WISP_ is reserved)", k)
-		}
-	}
-	for _, v := range s.Args {
-		if strings.ContainsRune(v, 0) {
-			return errors.New("arguments cannot contain NUL")
 		}
 	}
 	data, err := json.Marshal(s)
@@ -133,19 +138,19 @@ func Load(path string) (Bundle, error) {
 }
 
 type Status struct {
-	Session  string `json:"session"`
-	State    string `json:"state"`
-	Endpoint string `json:"endpoint"`
-	Revision string `json:"revision"`
+	Session   string   `json:"session"`
+	State     string   `json:"state"`
+	Endpoints []string `json:"endpoints"`
+	Revision  string   `json:"revision"`
 }
 
 type Target interface {
 	Up(context.Context, Bundle) error
 	List(context.Context) ([]Status, error)
 	Wait(context.Context, string) error
-	Restart(context.Context, string) error
 	Down(context.Context, string) error
 	Destroy(context.Context, string) error
-	Files(context.Context, string, string, string, io.Reader, io.Writer) error
-	Logs(context.Context, string, int, bool) error
+	Get(ctx context.Context, name, path string, out io.Writer) error
+	Put(ctx context.Context, name, path string, in io.Reader, emptyOnly bool) error
+	Logs(ctx context.Context, name string, tail int, follow bool) error
 }

@@ -1,4 +1,4 @@
-// Echo returns request metadata and echoes the request body.
+// Echo returns request metadata and echoes the request body on all listening ports.
 package main
 
 import (
@@ -9,11 +9,12 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
 func main() {
-	ln, err := listen()
+	lns, err := listeners()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -31,21 +32,39 @@ func main() {
 	})
 
 	srv := &http.Server{Handler: mux}
-	log.Fatal(srv.Serve(ln))
+	errc := make(chan error, len(lns))
+	for _, ln := range lns {
+		go func() {
+			errc <- srv.Serve(ln)
+		}()
+	}
+	log.Fatal(<-errc)
 }
 
-func listen() (net.Listener, error) {
-	if s := os.Getenv("WISP_LISTEN_FD"); s != "" {
-		fd, err := strconv.Atoi(s)
-		if err != nil {
-			return nil, err
+func listeners() ([]net.Listener, error) {
+	if raw := os.Getenv("WISP_LISTEN_FDS"); raw != "" {
+		var out []net.Listener
+		for part := range strings.SplitSeq(raw, ",") {
+			fd, err := strconv.Atoi(part)
+			if err != nil {
+				return nil, err
+			}
+			if err := syscall.SetNonblock(fd, true); err != nil {
+				return nil, err
+			}
+			f := os.NewFile(uintptr(fd), "listener")
+			ln, err := net.FileListener(f)
+			_ = f.Close()
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ln)
 		}
-		if err := syscall.SetNonblock(fd, true); err != nil {
-			return nil, err
-		}
-		f := os.NewFile(uintptr(fd), "listener")
-		defer f.Close()
-		return net.FileListener(f)
+		return out, nil
 	}
-	return net.Listen("tcp", ":8080")
+	ln, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		return nil, err
+	}
+	return []net.Listener{ln}, nil
 }
