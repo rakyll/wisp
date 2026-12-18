@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run from the repo root after building ./wisp. Use a disposable kube context.
+# Run from the repo root after installing wisp. Use a disposable kube context.
 set -eu
 target=${1:-local}
 case "$target" in
@@ -14,10 +14,10 @@ export WISP_HOME
 a="first-$$"
 b="second-$$"
 manifest="$WISP_HOME/wisp.yaml"
-wisp() { ./wisp --file "$manifest" "$@"; }
+wisp() { command wisp --file "$manifest" "$@"; }
 cleanup() {
-  wisp down "$a"
-  wisp down "$b"
+  wisp destroy "$a"
+  wisp destroy "$b"
   rm -rf "$WISP_HOME"
 }
 trap cleanup EXIT

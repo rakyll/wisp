@@ -34,3 +34,34 @@ func TestSessions(t *testing.T) {
 		t.Fatal(items, err)
 	}
 }
+
+func TestRetainedVolume(t *testing.T) {
+	target := Target{Root: filepath.Join(t.TempDir(), "sessions")}
+	spec := app.Spec{Session: "a", Filesystem: app.Filesystem{Size: "2Gi"}}
+	dir := filepath.Join(target.Root, spec.Session)
+	if err := ensureClaim(dir, spec); err != nil {
+		t.Fatal(err)
+	}
+	spec.Filesystem.Size = "1Gi"
+	if ensureClaim(dir, spec) == nil {
+		t.Fatal("changed the retained volume size")
+	}
+	if err := target.Down(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := existingClaim(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Destroy(t.Context(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(claimDir(dir)); !os.IsNotExist(err) {
+		t.Fatal("claim survived destroy")
+	}
+	if err := os.MkdirAll(claimDir(dir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Destroy(t.Context(), "a"); err == nil {
+		t.Fatal("removed an unowned directory")
+	}
+}

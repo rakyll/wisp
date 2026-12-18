@@ -33,6 +33,9 @@ func main() {
 }
 
 func execute(ctx context.Context, args []string) error {
+	if len(args) == 3 && args[0] == "__files" {
+		return kube.PodFiles(args[1], args[2])
+	}
 	if len(args) == 2 && args[0] == "__local" {
 		return local.Serve(ctx, args[1])
 	}
@@ -218,7 +221,7 @@ func cli() *cobra.Command {
 		}
 		return w.Flush()
 	})
-	ps.Aliases = []string{"list", "ls", "status"}
+	ps.Aliases = []string{"list", "status"}
 	ps.Flags().StringVarP(&format, "output", "o", "table", "table or json")
 
 	type operation func(context.Context, app.Target, string) error
@@ -242,11 +245,25 @@ func cli() *cobra.Command {
 		fmt.Printf("%s/%s restart requested\n", o.target, name)
 		return nil
 	})
-	named("down", "Remove the session and its deployed modules", func(ctx context.Context, t app.Target, name string) error {
+	named("down", "Stop the session and keep its persistent workspace", func(ctx context.Context, t app.Target, name string) error {
 		if err := t.Down(ctx, name); err != nil {
 			return err
 		}
-		fmt.Printf("%s/%s removed\n", o.target, name)
+		fmt.Printf("%s/%s stopped\n", o.target, name)
+		return nil
+	})
+	add("destroy SESSION", "Delete the session and its workspace permanently", cobra.ExactArgs(1), func(ctx context.Context, a []string) error {
+		if err := app.Name(a[0]); err != nil {
+			return err
+		}
+		t, err := o.backend()
+		if err != nil {
+			return err
+		}
+		if err = t.Destroy(ctx, a[0]); err != nil {
+			return err
+		}
+		fmt.Printf("%s/%s destroyed\n", o.target, a[0])
 		return nil
 	})
 	named("wait", "Wait up to 2 minutes for readiness", waitReady)
@@ -260,6 +277,7 @@ func cli() *cobra.Command {
 	})
 	logs.Flags().IntVar(&tail, "tail", 100, "lines to show per runner")
 	logs.Flags().BoolVarP(&follow, "follow", "f", false, "stream new lines")
+	o.fileCommands(root)
 	return root
 }
 

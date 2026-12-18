@@ -197,6 +197,21 @@ func Serve(ctx context.Context, dir string) (err error) {
 		return err
 	}
 	defer engine.Close()
+	scratch, err := os.MkdirTemp(dir, "scratch-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+	dataDir := workspace(dir, s.Spec.Filesystem)
+	if !s.Spec.Filesystem.Durable() {
+		if err = os.RemoveAll(dataDir); err != nil {
+			return err
+		}
+		defer os.RemoveAll(dataDir)
+	}
+	if err = engine.Mount(dataDir, scratch); err != nil {
+		return err
+	}
 	var ln net.Listener
 	if s.Spec.Kind == "http" {
 		ln, err = net.Listen("tcp", s.addr())
@@ -236,18 +251,18 @@ func Serve(ctx context.Context, dir string) (err error) {
 }
 
 func (t Target) Up(ctx context.Context, b app.Bundle) error {
-	return t.change(b.Spec.Session, &b, false)
+	return t.change(b.Spec.Session, &b, false, false)
 }
 func (t Target) Restart(ctx context.Context, name string) error {
-	return t.change(name, nil, true)
+	return t.change(name, nil, true, false)
 }
 func (t Target) Down(ctx context.Context, name string) error {
-	return t.change(name, nil, false)
+	return t.change(name, nil, false, false)
 }
 
 // Serialize changes, keep the last module until a replacement has started,
 // and restore the last session if binding or startup fails.
-func (t Target) change(name string, b *app.Bundle, restart bool) error {
+func (t Target) change(name string, b *app.Bundle, restart, destroy bool) error {
 	if err := app.Name(name); err != nil {
 		return err
 	}
@@ -266,13 +281,18 @@ func (t Target) change(name string, b *app.Bundle, restart bool) error {
 		return err
 	}
 	if b == nil && !restart {
-		if !exists {
-			return nil
+		if exists {
+			if err = stop(dir); err != nil {
+				return err
+			}
+			if err = os.RemoveAll(dir); err != nil {
+				return err
+			}
 		}
-		if err = stop(dir); err != nil {
-			return err
+		if destroy {
+			return dropClaim(dir)
 		}
-		return os.RemoveAll(dir)
+		return nil
 	}
 	next := previous
 	if b != nil {
@@ -285,6 +305,11 @@ func (t Target) change(name string, b *app.Bundle, restart bool) error {
 	}
 	if err = next.Spec.Validate(); err != nil {
 		return err
+	}
+	if next.Spec.Filesystem.Durable() {
+		if err = ensureClaim(dir, next.Spec); err != nil {
+			return err
+		}
 	}
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return err

@@ -19,13 +19,15 @@ import (
 type object = map[string]any
 
 const (
-	managed    = "app.kubernetes.io/managed-by"
-	sessionKey = "wisp.sh/session"
-	parts      = "wisp.sh/parts"
-	revision   = "wisp.sh/revision"
-	kind       = "wisp.sh/kind"
-	port       = "wisp.sh/port"
-	mount      = "/bundle"
+	managed     = "app.kubernetes.io/managed-by"
+	sessionKey  = "wisp.sh/session"
+	parts       = "wisp.sh/parts"
+	revision    = "wisp.sh/revision"
+	kind        = "wisp.sh/kind"
+	port        = "wisp.sh/port"
+	mount       = "/bundle"
+	durableKey  = "wisp.sh/persistent"
+	capacityKey = "wisp.sh/size"
 )
 
 func resource(name string) string { return "wisp-" + name }
@@ -81,7 +83,14 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 		items = append(items, object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": t.meta(s.Session, chunkName(s.Session, rev, i)), "immutable": true, "binaryData": data})
 	}
 	p := podPort(s.Port)
-	pod := t.sessionPod(s.Session, s.Kind, rev, p, len(items))
+	storage := s.Filesystem
+	pod := t.sessionPod(s.Session, s.Kind, rev, p, len(items), storage.Durable(), storage.Capacity())
+	if storage.Durable() {
+		meta := t.meta(s.Session, resource(s.Session))
+		meta["annotations"] = object{capacityKey: storage.Capacity()}
+		items = append(items, object{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": meta,
+			"spec": object{"accessModes": []string{storage.Mode()}, "resources": object{"requests": object{"storage": storage.Capacity()}}}})
+	}
 	if s.Kind == "http" {
 		items = append(items, object{
 			"apiVersion": "v1", "kind": "Service", "metadata": t.meta(s.Session, resource(s.Session)),
@@ -91,14 +100,18 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 	return append(items, pod), nil
 }
 
-func (t Target) sessionPod(session, mode, rev string, p, count int) object {
+func (t Target) sessionPod(session, mode, rev string, p, count int, durable bool, size string) object {
 	sources := make([]object, count)
 	for i := range sources {
 		sources[i] = object{"configMap": object{"name": chunkName(session, rev, i)}}
 	}
+	work := object{"name": "workspace", "emptyDir": object{"sizeLimit": size}}
+	if durable {
+		work = object{"name": "workspace", "persistentVolumeClaim": object{"claimName": resource(session)}}
+	}
 	container := object{
 		"name": "runner", "image": t.Image, "args": []string{"__pod", mount, rev},
-		"volumeMounts":    []object{{"name": "bundle", "mountPath": mount, "readOnly": true}},
+		"volumeMounts":    []object{{"name": "bundle", "mountPath": mount, "readOnly": true}, {"name": "workspace", "mountPath": "/data"}, {"name": "scratch", "mountPath": "/tmp"}},
 		"securityContext": object{"runAsNonRoot": true, "runAsUser": 65532, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": object{"drop": []string{"ALL"}}},
 	}
 	if mode == "http" {
@@ -106,14 +119,14 @@ func (t Target) sessionPod(session, mode, rev string, p, count int) object {
 		container["readinessProbe"] = object{"tcpSocket": object{"port": "http"}, "periodSeconds": 2}
 	}
 	meta := t.meta(session, resource(session))
-	meta["annotations"] = object{revision: rev, kind: mode, port: strconv.Itoa(p), parts: strconv.Itoa(count)}
+	meta["annotations"] = object{revision: rev, kind: mode, port: strconv.Itoa(p), parts: strconv.Itoa(count), durableKey: strconv.FormatBool(durable), capacityKey: size}
 	return object{
 		"apiVersion": "v1", "kind": "Pod", "metadata": meta,
 		"spec": object{
 			"automountServiceAccountToken": false, "enableServiceLinks": false,
-			"securityContext": object{"seccompProfile": object{"type": "RuntimeDefault"}},
+			"securityContext": object{"fsGroup": 65532, "seccompProfile": object{"type": "RuntimeDefault"}},
 			"containers":      []object{container},
-			"volumes":         []object{{"name": "bundle", "projected": object{"sources": sources}}},
+			"volumes":         []object{{"name": "bundle", "projected": object{"sources": sources}}, work, {"name": "scratch", "emptyDir": object{"sizeLimit": "64Mi"}}},
 		},
 	}
 }
@@ -172,6 +185,9 @@ func Serve(ctx context.Context, dir, expected string) error {
 		return err
 	}
 	defer engine.Close()
+	if err = engine.Mount("/data/workspace", "/tmp"); err != nil {
+		return err
+	}
 	var ln net.Listener
 	if b.Spec.Kind == "http" {
 		ln, err = net.Listen("tcp", ":"+strconv.Itoa(podPort(b.Spec.Port)))

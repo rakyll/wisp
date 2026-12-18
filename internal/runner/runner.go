@@ -23,9 +23,11 @@ import (
 )
 
 type Engine struct {
-	spec app.Spec
-	rt   wazero.Runtime
-	code wazero.CompiledModule
+	fs      wazero.FSConfig
+	unmount func()
+	spec    app.Spec
+	rt      wazero.Runtime
+	code    wazero.CompiledModule
 }
 
 func Compile(ctx context.Context, b app.Bundle) (*Engine, error) {
@@ -66,7 +68,12 @@ func (e *Engine) compile(ctx context.Context, data []byte) error {
 	return nil
 }
 
-func (e *Engine) Close() { e.rt.Close(context.Background()) }
+func (e *Engine) Close() {
+	e.rt.Close(context.Background())
+	if e.unmount != nil {
+		e.unmount()
+	}
+}
 
 func (e *Engine) invoke(ctx context.Context, in io.Reader, out io.Writer, request *http.Request) error {
 	cfg := wazero.NewModuleConfig().WithName("").WithEnv("WISP_SESSION", e.spec.Session).WithArgs(append([]string{e.spec.Session}, e.spec.Args...)...).
@@ -77,6 +84,9 @@ func (e *Engine) invoke(ctx context.Context, in io.Reader, out io.Writer, reques
 		case <-ctx.Done():
 		}
 	})
+	if e.fs != nil {
+		cfg = cfg.WithFSConfig(e.fs).WithEnv("PWD", "/workspace").WithEnv("TMPDIR", "/tmp")
+	}
 	for k, v := range e.spec.Env {
 		cfg = cfg.WithEnv(k, v)
 	}

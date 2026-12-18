@@ -43,7 +43,8 @@ type metadata struct {
 type pod struct {
 	Metadata metadata
 	Spec     struct {
-		Containers []struct{ Name, Image string }
+		Containers  []struct{ Name, Image string }
+		AccessModes []string
 	}
 	Status struct {
 		Phase      string
@@ -158,6 +159,15 @@ func (t Target) Up(ctx context.Context, b app.Bundle) error {
 	if err != nil {
 		return err
 	}
+	if b.Spec.Filesystem.Durable() {
+		claim, err := t.owned(ctx, name, "pvc")
+		if err != nil {
+			return err
+		}
+		if claim != nil && (claim.Metadata.Annotations[capacityKey] != b.Spec.Filesystem.Capacity() || len(claim.Spec.AccessModes) != 1 || claim.Spec.AccessModes[0] != b.Spec.Filesystem.Mode()) {
+			return fmt.Errorf("session %s already has a different volume size or access mode", name)
+		}
+	}
 	// Apply the session's immutable module chunks and optional Service first.
 	data, err := encodeList(items[:len(items)-1])
 	if err != nil {
@@ -192,7 +202,14 @@ func (t Target) Restart(ctx context.Context, name string) error {
 	if err != nil || httpPort < 1024 || httpPort > 65535 || t.Image == "" || len(a[revision]) != 16 || (a[kind] != "http" && a[kind] != "worker") {
 		return fmt.Errorf("invalid session metadata for %s", name)
 	}
-	return t.start(ctx, name, t.sessionPod(name, a[kind], a[revision], httpPort, n), true)
+	durable, err := strconv.ParseBool(a[durableKey])
+	if err != nil {
+		return fmt.Errorf("missing storage metadata, run wisp up %s", name)
+	}
+	if _, err = (app.Filesystem{Size: a[capacityKey]}).Bytes(); err != nil {
+		return err
+	}
+	return t.start(ctx, name, t.sessionPod(name, a[kind], a[revision], httpPort, n, durable, a[capacityKey]), true)
 }
 
 func (t Target) Down(ctx context.Context, name string) error {

@@ -20,12 +20,13 @@ const MaxModule = 32 << 20
 const ChunkSize = 768 << 10
 
 type Spec struct {
-	Session string            `json:"session" yaml:"session"`
-	Module  string            `json:"module" yaml:"module"`
-	Kind    string            `json:"kind" yaml:"kind"`
-	Port    int               `json:"port" yaml:"port"`
-	Args    []string          `json:"args,omitempty" yaml:"args"`
-	Env     map[string]string `json:"env,omitempty" yaml:"env"`
+	Filesystem Filesystem        `json:"filesystem" yaml:"filesystem"`
+	Session    string            `json:"session" yaml:"session"`
+	Module     string            `json:"module" yaml:"module"`
+	Kind       string            `json:"kind" yaml:"kind"`
+	Port       int               `json:"port" yaml:"port"`
+	Args       []string          `json:"args,omitempty" yaml:"args"`
+	Env        map[string]string `json:"env,omitempty" yaml:"env"`
 }
 
 type Bundle struct {
@@ -53,6 +54,9 @@ func Name(name string) error {
 
 func (s Spec) Validate() error {
 	if err := Name(s.Session); err != nil {
+		return err
+	}
+	if err := s.Filesystem.validate(); err != nil {
 		return err
 	}
 	if s.Module == "" {
@@ -139,5 +143,7 @@ type Target interface {
 	Wait(context.Context, string) error
 	Restart(context.Context, string) error
 	Down(context.Context, string) error
+	Destroy(context.Context, string) error
+	Files(context.Context, string, string, string, io.Reader, io.Writer) error
 	Logs(context.Context, string, int, bool) error
 }

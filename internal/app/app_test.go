@@ -57,3 +57,20 @@ func TestManifest(t *testing.T) {
 		t.Fatal(s, err)
 	}
 }
+
+func TestStorageConfig(t *testing.T) {
+	for input, want := range map[string]int64{"": 1 << 30, "1Gi": 1 << 30, "2Ki": 2048, "3Mi": 3 << 20, "1Ti": 1 << 40, "11": 11} {
+		got, err := (Filesystem{Size: input}).Bytes()
+		if err != nil || got != want {
+			t.Errorf("%q got %d %v", input, got, err)
+		}
+	}
+	for _, invalid := range []Filesystem{
+		{Size: "0"}, {Size: "-1"}, {Size: "99999999999Ti"}, {Size: "1.2Gi"}, {AccessMode: "ReadWriteMany"},
+		{Assets: map[string]string{"../secret": "bad"}}, {Assets: map[string]string{"x": "bad", "x/y": "bad"}},
+	} {
+		if invalid.validate() == nil {
+			t.Errorf("accepted %+v", invalid)
+		}
+	}
+}
