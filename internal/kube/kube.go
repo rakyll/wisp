@@ -90,16 +90,23 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 		if session == "" || m.Name != resource(session) {
 			continue
 		}
-		var endpoints []string
-		for port := range strings.SplitSeq(m.Annotations[portsKey], ",") {
-			if port != "" {
-				endpoints = append(endpoints, "http://"+m.Name+"."+t.Namespace+".svc:"+port)
+		ports := map[string]int{}
+		endpoints := map[string]string{}
+		for entry := range strings.SplitSeq(m.Annotations[portsKey], ",") {
+			name, port, ok := strings.Cut(entry, "=")
+			if !ok || name == "" || port == "" {
+				continue
 			}
+			if n, err := strconv.Atoi(port); err == nil {
+				ports[name] = n
+			}
+			endpoints[name] = "http://" + m.Name + "." + t.Namespace + ".svc:" + port
 		}
 		items = append(items, app.Status{
 			Session:   session,
 			Revision:  m.Annotations[revision],
 			State:     p.state(),
+			Ports:     ports,
 			Endpoints: endpoints,
 		})
 	}

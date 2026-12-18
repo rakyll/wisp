@@ -1,4 +1,5 @@
-// Echo returns request metadata and echoes the request body on all listening ports.
+// Echo returns request metadata and echoes the request body on the "http" port.
+// If a "health" port is also configured, it serves "ok" there.
 package main
 
 import (
@@ -14,9 +15,20 @@ import (
 )
 
 func main() {
-	lns, err := listeners()
+	ln, err := listen("http", ":8080")
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	if healthLn, err := listenFD("health"); err != nil {
+		log.Fatal(err)
+	} else if healthLn != nil {
+		healthMux := http.NewServeMux()
+		healthMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintln(w, "ok")
+		})
+		healthSrv := &http.Server{Handler: healthMux}
+		go func() { log.Fatal(healthSrv.Serve(healthLn)) }()
 	}
 
 	session := os.Getenv("WISP_SESSION")
@@ -32,39 +44,31 @@ func main() {
 	})
 
 	srv := &http.Server{Handler: mux}
-	errc := make(chan error, len(lns))
-	for _, ln := range lns {
-		go func() {
-			errc <- srv.Serve(ln)
-		}()
-	}
-	log.Fatal(<-errc)
+	log.Fatal(srv.Serve(ln))
 }
 
-func listeners() ([]net.Listener, error) {
-	if raw := os.Getenv("WISP_LISTEN_FDS"); raw != "" {
-		var out []net.Listener
-		for part := range strings.SplitSeq(raw, ",") {
-			fd, err := strconv.Atoi(part)
-			if err != nil {
-				return nil, err
-			}
-			if err := syscall.SetNonblock(fd, true); err != nil {
-				return nil, err
-			}
-			f := os.NewFile(uintptr(fd), "listener")
-			ln, err := net.FileListener(f)
-			_ = f.Close()
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, ln)
-		}
-		return out, nil
+func listen(name, fallbackAddr string) (net.Listener, error) {
+	ln, err := listenFD(name)
+	if err != nil || ln != nil {
+		return ln, err
 	}
-	ln, err := net.Listen("tcp", ":8080")
+	return net.Listen("tcp", fallbackAddr)
+}
+
+func listenFD(name string) (net.Listener, error) {
+	key := "WISP_PORT_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_FD"
+	raw := os.Getenv(key)
+	if raw == "" {
+		return nil, nil
+	}
+	fd, err := strconv.Atoi(raw)
 	if err != nil {
 		return nil, err
 	}
-	return []net.Listener{ln}, nil
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	return net.FileListener(f)
 }

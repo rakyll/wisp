@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -199,7 +201,7 @@ func cli() *cobra.Command {
 	var format string
 	ps := &cobra.Command{
 		Use:     "ps",
-		Aliases: []string{"list", "status"},
+		Aliases: []string{"list"},
 		Short:   "List sessions and endpoints",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -225,11 +227,7 @@ func cli() *cobra.Command {
 				return err
 			}
 			for _, s := range items {
-				ep := "-"
-				if len(s.Endpoints) > 0 {
-					ep = strings.Join(s.Endpoints, ",")
-				}
-				if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Session, s.State, ep, s.Revision); err != nil {
+				if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Session, s.State, formatEndpoints(s.Endpoints, ","), s.Revision); err != nil {
 					return err
 				}
 			}
@@ -238,6 +236,53 @@ func cli() *cobra.Command {
 	}
 	ps.Flags().StringVarP(&format, "output", "o", "table", "table or json")
 	root.AddCommand(ps)
+
+	var statusFormat string
+	status := &cobra.Command{
+		Use:   "status [SESSION]",
+		Short: "Show status and endpoints for a session",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			t, err := o.backend()
+			if err != nil {
+				return err
+			}
+			name, err := o.sessionName(args)
+			if err != nil {
+				return err
+			}
+			items, err := t.List(cmd.Context())
+			if err != nil {
+				return err
+			}
+			idx := slices.IndexFunc(items, func(s app.Status) bool { return s.Session == name })
+			if idx < 0 {
+				return fmt.Errorf("no session %q", name)
+			}
+			s := items[idx]
+			if statusFormat == "json" {
+				return json.NewEncoder(os.Stdout).Encode(s)
+			}
+			if statusFormat != "table" {
+				return errors.New("output must be table or json")
+			}
+			w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+			for _, row := range [][2]string{
+				{"session:", s.Session},
+				{"state:", s.State},
+				{"ports:", formatPorts(s.Ports)},
+				{"endpoints:", formatEndpoints(s.Endpoints, ", ")},
+				{"revision:", s.Revision},
+			} {
+				if _, err := fmt.Fprintf(w, "%s\t%s\n", row[0], row[1]); err != nil {
+					return err
+				}
+			}
+			return w.Flush()
+		},
+	}
+	status.Flags().StringVarP(&statusFormat, "output", "o", "table", "table or json")
+	root.AddCommand(status)
 
 	var tail int
 	var follow bool
@@ -383,6 +428,35 @@ func waitReady(ctx context.Context, t app.Target, name string) error {
 	}
 	fmt.Printf("%s ready\n", name)
 	return nil
+}
+
+func formatPorts(ports map[string]int) string {
+	if len(ports) == 0 {
+		return "-"
+	}
+	names := slices.Sorted(maps.Keys(ports))
+	parts := make([]string, len(names))
+	for i, name := range names {
+		parts[i] = name + "=" + strconv.Itoa(ports[name])
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatEndpoints(endpoints map[string]string, sep string) string {
+	if len(endpoints) == 0 {
+		return "-"
+	}
+	if len(endpoints) == 1 {
+		if ep, ok := endpoints["http"]; ok {
+			return ep
+		}
+	}
+	names := slices.Sorted(maps.Keys(endpoints))
+	parts := make([]string, len(names))
+	for i, name := range names {
+		parts[i] = name + "=" + endpoints[name]
+	}
+	return strings.Join(parts, sep)
 }
 
 func remotePath(arg string) (string, string, error) {

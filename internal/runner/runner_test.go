@@ -49,16 +49,16 @@ func TestMultiPortHTTP(t *testing.T) {
 	}
 	defer engine.Close()
 
-	ready := make(chan []int, 1)
+	ready := make(chan map[string]int, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- engine.Run(ctx, "127.0.0.1", []int{0, 0}, func(ports []int) error {
+		done <- engine.Run(ctx, "127.0.0.1", map[string]int{"http": 0, "health": 0}, func(ports map[string]int) error {
 			ready <- ports
 			return nil
 		})
 	}()
 
-	var ports []int
+	var ports map[string]int
 	select {
 	case ports = <-ready:
 	case err := <-done:
@@ -66,8 +66,8 @@ func TestMultiPortHTTP(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for runner")
 	}
-	if len(ports) != 2 || ports[0] == ports[1] {
-		t.Fatalf("expected 2 distinct ports, got %v", ports)
+	if len(ports) != 2 || ports["http"] == 0 || ports["health"] == 0 || ports["http"] == ports["health"] {
+		t.Fatalf("expected 2 distinct named ports, got %v", ports)
 	}
 
 	client := &http.Client{
@@ -76,27 +76,42 @@ func TestMultiPortHTTP(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	for _, p := range ports {
-		for range 4 {
-			wg.Go(func() {
-				url := fmt.Sprintf("http://127.0.0.1:%d/greet", p)
-				resp, err := client.Post(url, "text/plain", strings.NewReader("test"))
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				defer resp.Body.Close()
-				body, err := io.ReadAll(resp.Body)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				want := "[demo] Hi POST /greet\ntest"
-				if resp.StatusCode != http.StatusOK || string(body) != want {
-					t.Errorf("port %d: got %d %q, want %q", p, resp.StatusCode, body, want)
-				}
-			})
-		}
+	for range 4 {
+		wg.Go(func() {
+			url := fmt.Sprintf("http://127.0.0.1:%d/greet", ports["http"])
+			resp, err := client.Post(url, "text/plain", strings.NewReader("test"))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			want := "[demo] Hi POST /greet\ntest"
+			if resp.StatusCode != http.StatusOK || string(body) != want {
+				t.Errorf("http port: got %d %q, want %q", resp.StatusCode, body, want)
+			}
+		})
+		wg.Go(func() {
+			url := fmt.Sprintf("http://127.0.0.1:%d/", ports["health"])
+			resp, err := client.Get(url)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if resp.StatusCode != http.StatusOK || string(body) != "ok\n" {
+				t.Errorf("health port: got %d %q, want %q", resp.StatusCode, body, "ok\n")
+			}
+		})
 	}
 	wg.Wait()
 

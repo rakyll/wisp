@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,24 +49,17 @@ func chunkName(session, rev string, i int) string {
 	return fmt.Sprintf("%s-%s-%02d", resource(session), rev, i)
 }
 
-func podPorts(ports []int) []int {
+func podPorts(ports map[string]int) map[string]int {
 	if len(ports) == 0 {
-		return []int{7183}
+		return map[string]int{"http": 7183}
 	}
 	return ports
 }
 
-func portName(i int) string {
-	if i == 0 {
-		return "http"
-	}
-	return fmt.Sprintf("http-%d", i)
-}
-
-func formatPorts(ports []int) string {
-	parts := make([]string, len(ports))
-	for i, p := range ports {
-		parts[i] = strconv.Itoa(p)
+func formatPorts(names []string, ports map[string]int) string {
+	parts := make([]string, len(names))
+	for i, name := range names {
+		parts[i] = name + "=" + strconv.Itoa(ports[name])
 	}
 	return strings.Join(parts, ",")
 }
@@ -101,7 +96,8 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 		})
 	}
 	ports := podPorts(s.Ports)
-	pod := t.sessionPod(s.Session, rev, ports, len(items))
+	names := slices.Sorted(maps.Keys(ports))
+	pod := t.sessionPod(s.Session, rev, names, ports, len(items))
 	items = append(items, object{
 		"apiVersion": "v1",
 		"kind":       "PersistentVolumeClaim",
@@ -111,10 +107,9 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 			"resources":   object{"requests": object{"storage": "1Gi"}},
 		},
 	})
-	svcPorts := make([]object, len(ports))
-	for i, p := range ports {
-		name := portName(i)
-		svcPorts[i] = object{"name": name, "port": p, "targetPort": name}
+	svcPorts := make([]object, len(names))
+	for i, name := range names {
+		svcPorts[i] = object{"name": name, "port": ports[name], "targetPort": name}
 	}
 	items = append(items, object{
 		"apiVersion": "v1",
@@ -128,14 +123,18 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 	return append(items, pod), nil
 }
 
-func (t Target) sessionPod(session, rev string, ports []int, chunks int) object {
+func (t Target) sessionPod(session, rev string, names []string, ports map[string]int, chunks int) object {
 	sources := make([]object, chunks)
 	for i := range sources {
 		sources[i] = object{"configMap": object{"name": chunkName(session, rev, i)}}
 	}
-	containerPorts := make([]object, len(ports))
-	for i, p := range ports {
-		containerPorts[i] = object{"name": portName(i), "containerPort": p}
+	containerPorts := make([]object, len(names))
+	for i, name := range names {
+		containerPorts[i] = object{"name": name, "containerPort": ports[name]}
+	}
+	probePort := names[0]
+	if _, ok := ports["http"]; ok {
+		probePort = "http"
 	}
 	container := object{
 		"name":  "runner",
@@ -143,7 +142,7 @@ func (t Target) sessionPod(session, rev string, ports []int, chunks int) object 
 		"args":  []string{"__pod", mount, rev},
 		"ports": containerPorts,
 		"readinessProbe": object{
-			"tcpSocket":     object{"port": "http"},
+			"tcpSocket":     object{"port": probePort},
 			"periodSeconds": 2,
 		},
 		"volumeMounts": []object{
@@ -162,7 +161,7 @@ func (t Target) sessionPod(session, rev string, ports []int, chunks int) object 
 	meta := t.meta(session, resource(session))
 	meta["annotations"] = object{
 		revision: rev,
-		portsKey: formatPorts(ports),
+		portsKey: formatPorts(names, ports),
 	}
 	return object{
 		"apiVersion": "v1",

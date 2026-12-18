@@ -16,8 +16,10 @@ func TestManifest(t *testing.T) {
 		"session: " + strings.Repeat("a", 37),
 		"kind: http",
 		"env: {WISP_SESSION: other}",
-		"ports: [80]",
-		"ports: [8080, 8080]",
+		"ports: {http: 80}",
+		"ports: {http: 8080, admin: 8080}",
+		"ports: {HTTP: 8080}",
+		"ports: {" + strings.Repeat("a", 16) + ": 8080}",
 		"---\nsession: extra",
 	}
 	for _, input := range invalid {
@@ -33,15 +35,18 @@ func TestManifest(t *testing.T) {
 		}
 	}
 
-	if err := os.WriteFile(path, []byte("session: sample\nmodule: app.wasm\nports: [8080, 9090]\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("session: sample\nmodule: app.wasm\nports:\n  http: 8080\n  health: 9090\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s, err := ReadSpec(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Session != "sample" || len(s.Ports) != 2 || s.Ports[0] != 8080 || s.Ports[1] != 9090 {
+	if s.Session != "sample" || len(s.Ports) != 2 || s.Ports["http"] != 8080 || s.Ports["health"] != 9090 {
 		t.Fatalf("unexpected spec: %+v", s)
+	}
+	if got := PortEnvVar("health-check"); got != "WISP_PORT_HEALTH_CHECK_FD" {
+		t.Fatalf("PortEnvVar = %q", got)
 	}
 
 	b1 := Bundle{Spec: s, Wasm: []byte("wasm")}

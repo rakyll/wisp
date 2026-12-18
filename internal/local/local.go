@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -45,13 +45,13 @@ func New() (Target, error) {
 type state struct {
 	Spec       app.Spec
 	Revision   string
-	BoundPorts []int
+	BoundPorts map[string]int
 }
 
-func (s state) endpoints() []string {
-	out := make([]string, len(s.BoundPorts))
-	for i, p := range s.BoundPorts {
-		out[i] = "http://127.0.0.1:" + strconv.Itoa(p)
+func (s state) endpoints() map[string]string {
+	out := make(map[string]string, len(s.BoundPorts))
+	for name, p := range s.BoundPorts {
+		out[name] = "http://127.0.0.1:" + strconv.Itoa(p)
 	}
 	return out
 }
@@ -268,8 +268,8 @@ func Serve(ctx context.Context, dir string) (err error) {
 			}
 		}
 	}()
-	return engine.Run(ctx, "127.0.0.1", s.BoundPorts, func(ports []int) error {
-		if !slices.Equal(s.BoundPorts, ports) {
+	return engine.Run(ctx, "127.0.0.1", s.BoundPorts, func(ports map[string]int) error {
+		if !maps.Equal(s.BoundPorts, ports) {
 			s.BoundPorts = ports
 			if err := save(dir, s); err != nil {
 				return err
@@ -304,9 +304,9 @@ func (t Target) Up(ctx context.Context, b app.Bundle) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	next := state{Spec: b.Spec, Revision: b.Revision(), BoundPorts: slices.Clone(b.Spec.Ports)}
-	if len(b.Spec.Ports) == 0 && len(previous.Spec.Ports) == 0 && len(previous.BoundPorts) == 1 {
-		next.BoundPorts = slices.Clone(previous.BoundPorts)
+	next := state{Spec: b.Spec, Revision: b.Revision(), BoundPorts: maps.Clone(b.Spec.Ports)}
+	if len(b.Spec.Ports) == 0 && len(previous.Spec.Ports) == 0 && previous.BoundPorts["http"] != 0 {
+		next.BoundPorts = map[string]int{"http": previous.BoundPorts["http"]}
 	}
 	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -436,6 +436,7 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 		item := app.Status{Session: s.Spec.Session, State: "stopped", Revision: s.Revision}
 		if live {
 			item.State = "ready"
+			item.Ports = maps.Clone(s.BoundPorts)
 			item.Endpoints = s.endpoints()
 		}
 		items = append(items, item)

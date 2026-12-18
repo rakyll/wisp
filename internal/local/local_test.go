@@ -15,9 +15,9 @@ func TestSessions(t *testing.T) {
 	ctx := t.Context()
 	for _, name := range []string{"alice", "bob"} {
 		s := state{
-			Spec:       app.Spec{Session: name, Module: "demo.wasm", Ports: []int{8080, 9090}},
+			Spec:       app.Spec{Session: name, Module: "demo.wasm", Ports: map[string]int{"http": 8080, "health": 9090}},
 			Revision:   "aabbccddeeff1234",
-			BoundPorts: []int{8080, 9090},
+			BoundPorts: map[string]int{"http": 8080, "health": 9090},
 		}
 		dir := filepath.Join(target.Root, name)
 		if err := os.MkdirAll(dir, 0o700); err != nil {

@@ -25,7 +25,7 @@ const (
 type Spec struct {
 	Session string            `json:"session" yaml:"session"`
 	Module  string            `json:"module" yaml:"module"`
-	Ports   []int             `json:"ports,omitempty" yaml:"ports"`
+	Ports   map[string]int    `json:"ports,omitempty" yaml:"ports"`
 	Env     map[string]string `json:"env,omitempty" yaml:"env"`
 }
 
@@ -64,15 +64,18 @@ func (s Spec) Validate() error {
 	if len(s.Ports) > MaxPorts {
 		return fmt.Errorf("at most %d ports are supported", MaxPorts)
 	}
-	seen := make(map[int]struct{}, len(s.Ports))
-	for _, p := range s.Ports {
+	seen := make(map[int]string, len(s.Ports))
+	for name, p := range s.Ports {
+		if len(name) > 15 || !namePattern.MatchString(name) {
+			return fmt.Errorf("invalid port name %q (use 1–15 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit)", name)
+		}
 		if p < 1024 || p > 65535 {
-			return fmt.Errorf("port %d must be between 1024 and 65535", p)
+			return fmt.Errorf("port %q (%d) must be between 1024 and 65535", name, p)
 		}
-		if _, dup := seen[p]; dup {
-			return fmt.Errorf("duplicate port %d", p)
+		if other, dup := seen[p]; dup {
+			return fmt.Errorf("ports %q and %q cannot share %d", other, name, p)
 		}
-		seen[p] = struct{}{}
+		seen[p] = name
 	}
 	for k, v := range s.Env {
 		if !envPattern.MatchString(k) || strings.ContainsRune(v, 0) || strings.HasPrefix(k, "WISP_") {
@@ -137,11 +140,18 @@ func Load(path string) (Bundle, error) {
 	return Bundle{Spec: s, Wasm: data}, nil
 }
 
+// PortEnvVar returns the WASI environment variable name for a named port's
+// pre-opened listener file descriptor (e.g. "http" -> "WISP_PORT_HTTP_FD").
+func PortEnvVar(name string) string {
+	return "WISP_PORT_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_FD"
+}
+
 type Status struct {
-	Session   string   `json:"session"`
-	State     string   `json:"state"`
-	Endpoints []string `json:"endpoints"`
-	Revision  string   `json:"revision"`
+	Session   string            `json:"session"`
+	State     string            `json:"state"`
+	Ports     map[string]int    `json:"ports,omitempty"`
+	Endpoints map[string]string `json:"endpoints,omitempty"`
+	Revision  string            `json:"revision"`
 }
 
 type Target interface {

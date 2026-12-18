@@ -45,6 +45,7 @@ Use `-F path/to/wisp.yaml` to select a manifest. Module paths resolve relative t
 | `wisp up [SESSION] [--wait]` | Compile the module and start or update the session (`--wait` waits up to 2 minutes for readiness). |
 | `wisp wait [SESSION]` | Check the local runner or wait for Pod readiness. |
 | `wisp ps` | List sessions on the current target with state, endpoints and revision (`-o json` for JSON). |
+| `wisp status [SESSION]` | Show state, ports, endpoints and revision for one session (`-o json` for JSON). |
 | `wisp logs [SESSION] [-f]` | Show or follow output from the session runner. |
 | `wisp down [SESSION]` | Stop and remove the session runner. Keep `/workspace`. |
 | `wisp destroy SESSION` | Stop the session and permanently delete `/workspace` (local volume or Kubernetes PVC). |
@@ -59,7 +60,9 @@ Each Wisp app runs as a server inside its session, accepting connections on pre-
 ```yaml
 session: echo
 module: ./echo.wasm
-ports: [8080, 9090]
+ports:
+  http: 8080
+  health: 9090
 env:
   GREETING: Received
 ```
@@ -68,8 +71,8 @@ env:
 |---|---|
 | `session` | Default tenant name. Use 1–36 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit. |
 | `module` | Path to the compiled WASI Preview 1 module (up to 32 MiB), resolved relative to the manifest. |
-| `ports` | Optional list of up to 16 distinct ports (`1024`–`65535`). Omit for one port (auto-assigned locally, `7183` in Kubernetes). |
-| `env` | Optional string map. The runner sets `WISP_SESSION` to the session name and `WISP_LISTEN_FDS` to the comma-separated pre-opened TCP listener descriptors in port order. |
+| `ports` | Optional map of up to 16 named ports (names: 1–15 lowercase letters, digits or hyphens; values: distinct ports `1024`–`65535`). Omit for one `http` port (auto-assigned locally, `7183` in Kubernetes). |
+| `env` | Optional string map. The runner sets `WISP_SESSION` to the session name and `WISP_PORT_<NAME>_FD` (uppercase, `-` replaced with `_`) to each pre-opened TCP listener descriptor. |
 
 ## Session filesystems
 
@@ -80,21 +83,15 @@ Every session mounts two WASI directories:
 | `/workspace` | Persistent across updates and `down`. Lives in `$WISP_HOME/volumes/<session>/workspace` locally and a `1Gi` PVC on Kubernetes. Deleted by `wisp destroy`. |
 | `/tmp` | Ephemeral scratch space (`64Mi` on Kubernetes). Starts empty with each local runner or Pod. |
 
-The [files example](examples/files/main.go) serves files from `/workspace` (`GET`, `PUT`, `POST`, `DELETE`) and tracks request counts in `/tmp/count`.
+Copy files into or out of `/workspace`, or snapshot and restore it across sessions:
 
 ```sh
-GOOS=wasip1 GOARCH=wasm go build -o examples/files/files.wasm ./examples/files
-wisp up -F examples/files/wisp.yaml
-url=$(wisp ps | awk '$1 == "files" {print $3}')
-curl -X PUT -d "saved" "$url/hello.txt"
-curl "$url/hello.txt"                   # saved
-wisp cp files:/workspace/hello.txt ./hello.txt
-wisp snapshot files
-wisp destroy files
-wisp up -F examples/files/wisp.yaml
-wisp restore files.tar files
-curl "$url/hello.txt"                   # saved
-wisp destroy files
+wisp cp ./notes.txt alice:/workspace/notes.txt
+wisp cp alice:/workspace/notes.txt ./copy.txt
+wisp snapshot alice
+wisp destroy alice
+wisp up alice -F examples/echo/wisp.yaml --wait
+wisp restore alice.tar alice
 ```
 
 ## Kubernetes
@@ -111,7 +108,7 @@ wisp up alice -F examples/echo/wisp.yaml --wait
 wisp ps
 ```
 
-Each session gets a ClusterIP Service exposing its configured ports (`http`, `http-1`, …). Forward a port to test locally:
+Each session gets a ClusterIP Service exposing its named ports (e.g. `http`, `health`). Forward a port to test locally:
 
 ```sh
 kubectl --context kind-dev -n default port-forward service/wisp-alice 7183:http

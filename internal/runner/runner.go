@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -88,23 +88,17 @@ func (e *Engine) Close() {
 	_ = e.rt.Close(context.Background())
 }
 
-func (e *Engine) moduleConfig(ctx context.Context, numPorts int) wazero.ModuleConfig {
+func (e *Engine) moduleConfig(ctx context.Context, names []string) wazero.ModuleConfig {
 	// wazero's poll_oneoff sleeps for the full clock timeout even when a
 	// non-blocking socket subscription is present. Cap individual sleeps so
 	// Go's WASI netpoller wakes promptly for incoming connections while still
 	// respecting timers via SysNanotime and avoiding busy spinning.
 	const maxPollSleep = 5 * time.Millisecond
 
-	fds := make([]string, numPorts)
-	for i := range numPorts {
-		fds[i] = strconv.Itoa(3 + e.preopens + i)
-	}
-
 	cfg := wazero.NewModuleConfig().
 		WithName("").
 		WithStartFunctions().
 		WithEnv("WISP_SESSION", e.spec.Session).
-		WithEnv("WISP_LISTEN_FDS", strings.Join(fds, ",")).
 		WithArgs(e.spec.Session).
 		WithStdout(os.Stdout).
 		WithStderr(os.Stderr).
@@ -122,6 +116,9 @@ func (e *Engine) moduleConfig(ctx context.Context, numPorts int) wazero.ModuleCo
 			case <-ctx.Done():
 			}
 		})
+	for i, name := range names {
+		cfg = cfg.WithEnv(app.PortEnvVar(name), strconv.Itoa(3+e.preopens+i))
+	}
 	if e.fs != nil {
 		cfg = cfg.WithFSConfig(e.fs).WithEnv("PWD", "/workspace").WithEnv("TMPDIR", "/tmp")
 	}
@@ -131,17 +128,17 @@ func (e *Engine) moduleConfig(ctx context.Context, numPorts int) wazero.ModuleCo
 	return cfg
 }
 
-func freePorts(host string, requested []int) ([]int, error) {
-	bound := make([]int, len(requested))
+func freePorts(host string, names []string, requested map[string]int) (map[string]int, error) {
+	bound := make(map[string]int, len(names))
 	var opened []net.Listener
 	defer func() {
 		for _, ln := range opened {
 			_ = ln.Close()
 		}
 	}()
-	for i, p := range requested {
-		if p != 0 {
-			bound[i] = p
+	for _, name := range names {
+		if p := requested[name]; p != 0 {
+			bound[name] = p
 			continue
 		}
 		ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
@@ -149,30 +146,37 @@ func freePorts(host string, requested []int) ([]int, error) {
 			return nil, err
 		}
 		opened = append(opened, ln)
-		bound[i] = ln.Addr().(*net.TCPAddr).Port
+		bound[name] = ln.Addr().(*net.TCPAddr).Port
 	}
 	return bound, nil
 }
 
-func (e *Engine) instantiate(ctx context.Context, host string, ports []int) (api.Module, []int, error) {
+func (e *Engine) instantiate(ctx context.Context, host string, ports map[string]int) (api.Module, map[string]int, error) {
 	if len(ports) == 0 {
-		ports = []int{0}
+		ports = map[string]int{"http": 0}
 	}
-	hasAuto := slices.Contains(ports, 0)
+	names := slices.Sorted(maps.Keys(ports))
+	hasAuto := false
+	for _, p := range ports {
+		if p == 0 {
+			hasAuto = true
+			break
+		}
+	}
 	attempts := 1
 	if hasAuto {
 		attempts = 8
 	}
-	cfg := e.moduleConfig(ctx, len(ports))
+	cfg := e.moduleConfig(ctx, names)
 	var lastErr error
 	for range attempts {
-		bound, err := freePorts(host, ports)
+		bound, err := freePorts(host, names, ports)
 		if err != nil {
 			return nil, nil, err
 		}
 		sockCfg := sock.NewConfig()
-		for _, p := range bound {
-			sockCfg = sockCfg.WithTCPListener(host, p)
+		for _, name := range names {
+			sockCfg = sockCfg.WithTCPListener(host, bound[name])
 		}
 		mod, err := e.rt.InstantiateModule(sock.WithConfig(ctx, sockCfg), e.code, cfg)
 		if err == nil {
@@ -186,9 +190,9 @@ func (e *Engine) instantiate(ctx context.Context, host string, ports []int) (api
 	return nil, nil, lastErr
 }
 
-// Run pre-opens one TCP listener per port on host, notifies onReady with the
-// bound ports, and runs the guest server until ctx is cancelled or it exits.
-func (e *Engine) Run(ctx context.Context, host string, ports []int, onReady func([]int) error) error {
+// Run pre-opens one TCP listener per named port on host, notifies onReady with
+// the bound ports, and runs the guest server until ctx is cancelled or it exits.
+func (e *Engine) Run(ctx context.Context, host string, ports map[string]int, onReady func(map[string]int) error) error {
 	log.Printf("starting session %s", e.spec.Session)
 	mod, bound, err := e.instantiate(ctx, host, ports)
 	if err != nil {

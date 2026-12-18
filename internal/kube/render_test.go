@@ -16,7 +16,7 @@ func TestProjectedBundleAndMultiPort(t *testing.T) {
 		Spec: app.Spec{
 			Session: "demo",
 			Module:  "demo.wasm",
-			Ports:   []int{8080, 9090},
+			Ports:   map[string]int{"http": 8080, "health": 9090},
 			Env:     map[string]string{"K": "V"},
 		},
 		Wasm: bytes.Repeat([]byte("wasm"), app.ChunkSize/2+1),
@@ -44,11 +44,11 @@ func TestProjectedBundleAndMultiPort(t *testing.T) {
 	}
 
 	svcPorts := items[4]["spec"].(object)["ports"].([]object)
-	if len(svcPorts) != 2 || svcPorts[0]["port"] != 8080 || svcPorts[1]["port"] != 9090 || svcPorts[0]["name"] != "http" || svcPorts[1]["name"] != "http-1" {
+	if len(svcPorts) != 2 || svcPorts[0]["name"] != "health" || svcPorts[0]["port"] != 9090 || svcPorts[1]["name"] != "http" || svcPorts[1]["port"] != 8080 {
 		t.Fatalf("unexpected service ports: %+v", svcPorts)
 	}
 	podMeta := items[5]["metadata"].(object)
-	if podMeta["annotations"].(object)[portsKey] != "8080,9090" {
+	if podMeta["annotations"].(object)[portsKey] != "health=9090,http=8080" {
 		t.Fatalf("unexpected pod ports annotation: %+v", podMeta["annotations"])
 	}
 

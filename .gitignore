@@ -2,4 +2,3 @@
 /bin/
 .DS_Store
 /examples/echo/echo.wasm
-/examples/files/files.wasm
