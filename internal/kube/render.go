@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"wasm-kube/internal/app"
-	"wasm-kube/internal/runner"
+	"github.com/rakyll/wisp/internal/app"
+	"github.com/rakyll/wisp/internal/runner"
 )
 
 type object = map[string]any
@@ -23,7 +23,6 @@ const (
 	sessionKey  = "wisp.sh/session"
 	parts       = "wisp.sh/parts"
 	revision    = "wisp.sh/revision"
-	kind        = "wisp.sh/kind"
 	port        = "wisp.sh/port"
 	mount       = "/bundle"
 	durableKey  = "wisp.sh/persistent"
@@ -84,23 +83,21 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 	}
 	p := podPort(s.Port)
 	storage := s.Filesystem
-	pod := t.sessionPod(s.Session, s.Kind, rev, p, len(items), storage.Durable(), storage.Capacity())
+	pod := t.sessionPod(s.Session, rev, p, len(items), storage.Durable(), storage.Capacity())
 	if storage.Durable() {
 		meta := t.meta(s.Session, resource(s.Session))
 		meta["annotations"] = object{capacityKey: storage.Capacity()}
 		items = append(items, object{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": meta,
 			"spec": object{"accessModes": []string{storage.Mode()}, "resources": object{"requests": object{"storage": storage.Capacity()}}}})
 	}
-	if s.Kind == "http" {
-		items = append(items, object{
-			"apiVersion": "v1", "kind": "Service", "metadata": t.meta(s.Session, resource(s.Session)),
-			"spec": object{"selector": labels(s.Session), "ports": []object{{"name": "http", "port": p, "targetPort": "http"}}},
-		})
-	}
+	items = append(items, object{
+		"apiVersion": "v1", "kind": "Service", "metadata": t.meta(s.Session, resource(s.Session)),
+		"spec": object{"selector": labels(s.Session), "ports": []object{{"name": "http", "port": p, "targetPort": "http"}}},
+	})
 	return append(items, pod), nil
 }
 
-func (t Target) sessionPod(session, mode, rev string, p, count int, durable bool, size string) object {
+func (t Target) sessionPod(session, rev string, p, count int, durable bool, size string) object {
 	sources := make([]object, count)
 	for i := range sources {
 		sources[i] = object{"configMap": object{"name": chunkName(session, rev, i)}}
@@ -114,12 +111,10 @@ func (t Target) sessionPod(session, mode, rev string, p, count int, durable bool
 		"volumeMounts":    []object{{"name": "bundle", "mountPath": mount, "readOnly": true}, {"name": "workspace", "mountPath": "/data"}, {"name": "scratch", "mountPath": "/tmp"}},
 		"securityContext": object{"runAsNonRoot": true, "runAsUser": 65532, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": object{"drop": []string{"ALL"}}},
 	}
-	if mode == "http" {
-		container["ports"] = []object{{"name": "http", "containerPort": p}}
-		container["readinessProbe"] = object{"tcpSocket": object{"port": "http"}, "periodSeconds": 2}
-	}
+	container["ports"] = []object{{"name": "http", "containerPort": p}}
+	container["readinessProbe"] = object{"tcpSocket": object{"port": "http"}, "periodSeconds": 2}
 	meta := t.meta(session, resource(session))
-	meta["annotations"] = object{revision: rev, kind: mode, port: strconv.Itoa(p), parts: strconv.Itoa(count), durableKey: strconv.FormatBool(durable), capacityKey: size}
+	meta["annotations"] = object{revision: rev, port: strconv.Itoa(p), parts: strconv.Itoa(count), durableKey: strconv.FormatBool(durable), capacityKey: size}
 	return object{
 		"apiVersion": "v1", "kind": "Pod", "metadata": meta,
 		"spec": object{
@@ -188,13 +183,10 @@ func Serve(ctx context.Context, dir, expected string) error {
 	if err = engine.Mount("/data/workspace", "/tmp"); err != nil {
 		return err
 	}
-	var ln net.Listener
-	if b.Spec.Kind == "http" {
-		ln, err = net.Listen("tcp", ":"+strconv.Itoa(podPort(b.Spec.Port)))
-		if err != nil {
-			return err
-		}
-		defer ln.Close()
+	ln, err := net.Listen("tcp", ":"+strconv.Itoa(podPort(b.Spec.Port)))
+	if err != nil {
+		return err
 	}
+	defer ln.Close()
 	return engine.Run(ctx, ln)
 }

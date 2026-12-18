@@ -1,4 +1,4 @@
-module wasm-kube
+module github.com/rakyll/wisp
 
 go 1.25.0
 

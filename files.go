@@ -9,9 +9,9 @@ import (
 	"os"
 	"strings"
 
+	"github.com/rakyll/wisp/internal/app"
+	"github.com/rakyll/wisp/internal/volume"
 	"github.com/spf13/cobra"
-	"wasm-kube/internal/app"
-	"wasm-kube/internal/volume"
 )
 
 func remote(arg string) (session, name string, err error) {

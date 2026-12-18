@@ -14,10 +14,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"wasm-kube/internal/app"
-	"wasm-kube/internal/kube"
-	"wasm-kube/internal/local"
-	"wasm-kube/internal/runner"
+	"github.com/rakyll/wisp/internal/app"
+	"github.com/rakyll/wisp/internal/kube"
+	"github.com/rakyll/wisp/internal/local"
+	"github.com/rakyll/wisp/internal/runner"
 )
 
 func main() {
@@ -104,8 +104,8 @@ func (o *options) bundle(ctx context.Context) (app.Bundle, error) {
 func cli() *cobra.Command {
 	o := &options{}
 	root := &cobra.Command{
-		Use: "wisp", Short: "Run isolated WASI sessions locally or on Kubernetes",
-		Long: "Run isolated WASI sessions locally or on Kubernetes.\nEach named session runs one module. Omit SESSION to use the manifest default.",
+		Use: "wisp", Short: "Run isolated HTTP sessions with WASI modules locally or on Kubernetes",
+		Long: "Run isolated HTTP sessions with WASI modules locally or on Kubernetes.\nEach named session runs one module. Omit SESSION to use the manifest default.",
 		Example: `  wisp init hello
   wisp up
   wisp ps
@@ -155,7 +155,7 @@ func cli() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("%s  %s  %d bytes  %s\n", b.Spec.Session, b.Spec.Kind, len(b.Wasm), b.Revision())
+		fmt.Printf("%s  %d bytes  %s\n", b.Spec.Session, len(b.Wasm), b.Revision())
 		return nil
 	})
 	add("render [SESSION]", "Print the Kubernetes resources as JSON, offline", sessionArg, func(ctx context.Context, a []string) error {
@@ -215,9 +215,9 @@ func cli() *cobra.Command {
 			return errors.New("output must be table or json")
 		}
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 3, ' ', 0)
-		fmt.Fprintln(w, "SESSION\tKIND\tSTATE\tENDPOINT\tREVISION")
+		fmt.Fprintln(w, "SESSION\tSTATE\tENDPOINT\tREVISION")
 		for _, s := range items {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", s.Session, s.Kind, s.State, s.Endpoint, s.Revision)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Session, s.State, s.Endpoint, s.Revision)
 		}
 		return w.Flush()
 	})

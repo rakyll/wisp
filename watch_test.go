@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"wasm-kube/internal/app"
+	"github.com/rakyll/wisp/internal/app"
 )
 
 func TestWatch(t *testing.T) {

@@ -30,7 +30,7 @@ request() {
       printf %s "$2" | kubectl --context "$WISP_CONTEXT" create --raw "$proxy" -f -
     fi
   else
-    url=$(wisp ps | awk -v id="$1" '$1==id {print $4}')
+    url=$(wisp ps | awk -v id="$1" '$1==id {print $3}')
     if [ "$#" = 1 ]; then curl -fsS "$url/"; else curl -fsS -d "$2" "$url/"; fi
   fi
 }

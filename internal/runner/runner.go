@@ -19,7 +19,7 @@ import (
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 	"github.com/tetratelabs/wazero/sys"
 
-	"wasm-kube/internal/app"
+	"github.com/rakyll/wisp/internal/app"
 )
 
 type Engine struct {
@@ -90,9 +90,7 @@ func (e *Engine) invoke(ctx context.Context, in io.Reader, out io.Writer, reques
 	for k, v := range e.spec.Env {
 		cfg = cfg.WithEnv(k, v)
 	}
-	if request != nil {
-		cfg = cfg.WithEnv("WISP_METHOD", request.Method).WithEnv("WISP_PATH", request.URL.EscapedPath()).WithEnv("WISP_QUERY", request.URL.RawQuery)
-	}
+	cfg = cfg.WithEnv("WISP_METHOD", request.Method).WithEnv("WISP_PATH", request.URL.EscapedPath()).WithEnv("WISP_QUERY", request.URL.RawQuery)
 	instance, err := e.rt.InstantiateModule(ctx, e.code, cfg)
 	if instance != nil {
 		instance.Close(ctx)
@@ -152,11 +150,7 @@ func (e *Engine) handler() http.Handler {
 }
 
 func (e *Engine) Run(ctx context.Context, ln net.Listener) error {
-	log.Printf("starting session %s (%s)", e.spec.Session, e.spec.Kind)
-	if e.spec.Kind == "worker" {
-		e.worker(ctx)
-		return nil
-	}
+	log.Printf("starting session %s", e.spec.Session)
 	srv := http.Server{Handler: e.handler(), ReadTimeout: 30 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	stop := context.AfterFunc(ctx, func() { srv.Close() })
 	defer stop()
@@ -165,25 +159,4 @@ func (e *Engine) Run(ctx context.Context, ln net.Listener) error {
 		return nil
 	}
 	return err
-}
-
-func (e *Engine) worker(ctx context.Context) {
-	delay := time.Second
-	for ctx.Err() == nil {
-		start := time.Now()
-		err := e.invoke(ctx, bytes.NewReader(nil), os.Stdout, nil)
-		if ctx.Err() != nil {
-			return
-		}
-		if time.Since(start) > time.Minute {
-			delay = time.Second
-		}
-		log.Printf("worker exited (%v), restarting in %s", err, delay)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(delay):
-			delay = min(2*delay, 30*time.Second)
-		}
-	}
 }

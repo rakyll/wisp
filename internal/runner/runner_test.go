@@ -2,14 +2,12 @@ package runner
 
 import (
 	"bytes"
-	"context"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
-	"wasm-kube/internal/app"
+	"github.com/rakyll/wisp/internal/app"
 )
 
 func TestConcurrentHTTP(t *testing.T) {
@@ -39,26 +37,5 @@ func TestCompileRejectsUnsupportedModules(t *testing.T) {
 			e.Close()
 			t.Fatalf("accepted %x", data)
 		}
-	}
-}
-
-func TestStopWorker(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	engine, err := Compile(ctx, app.Bundle{Spec: app.Spec{Session: "jobs", Kind: "worker"}, Wasm: app.Example})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer engine.Close()
-	done := make(chan error, 1)
-	go func() { done <- engine.Run(ctx, nil) }()
-	time.AfterFunc(50*time.Millisecond, cancel)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("worker did not stop during backoff")
 	}
 }

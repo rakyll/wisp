@@ -21,7 +21,7 @@ func Init(path, name string) error {
 	if err := create(module, Example); err != nil {
 		return err
 	}
-	manifest := fmt.Sprintf("session: %s\nmodule: ./hello.wasm\nkind: http\n", name)
+	manifest := fmt.Sprintf("session: %s\nmodule: ./hello.wasm\n", name)
 	if err := create(path, []byte(manifest)); err != nil {
 		os.Remove(module)
 		return err

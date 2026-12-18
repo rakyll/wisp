@@ -17,8 +17,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"wasm-kube/internal/app"
-	"wasm-kube/internal/runner"
+	"github.com/rakyll/wisp/internal/app"
+	"github.com/rakyll/wisp/internal/runner"
 )
 
 type Target struct{ Root string }
@@ -59,7 +59,8 @@ func read(dir string) (state, error) {
 	if _, err := strconv.ParseUint(s.Revision, 16, 64); err != nil {
 		return s, err
 	}
-	return s, s.Spec.Validate()
+	// Older sessions must still be readable for listing, replacement and cleanup.
+	return s, app.Name(s.Spec.Session)
 }
 
 func save(dir string, s state) error {
@@ -184,6 +185,9 @@ func Serve(ctx context.Context, dir string) (err error) {
 	if err != nil {
 		return err
 	}
+	if err = s.Spec.Validate(); err != nil {
+		return err
+	}
 	data, err := os.ReadFile(filepath.Join(dir, s.Revision+".wasm"))
 	if err != nil {
 		return err
@@ -212,18 +216,15 @@ func Serve(ctx context.Context, dir string) (err error) {
 	if err = engine.Mount(dataDir, scratch); err != nil {
 		return err
 	}
-	var ln net.Listener
-	if s.Spec.Kind == "http" {
-		ln, err = net.Listen("tcp", s.addr())
-		if err != nil {
+	ln, err := net.Listen("tcp", s.addr())
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	if s.BoundPort == 0 {
+		s.BoundPort = ln.Addr().(*net.TCPAddr).Port
+		if err = save(dir, s); err != nil {
 			return err
-		}
-		defer ln.Close()
-		if s.BoundPort == 0 {
-			s.BoundPort = ln.Addr().(*net.TCPAddr).Port
-			if err = save(dir, s); err != nil {
-				return err
-			}
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -297,7 +298,7 @@ func (t Target) change(name string, b *app.Bundle, restart, destroy bool) error 
 	next := previous
 	if b != nil {
 		next = state{Spec: b.Spec, Revision: b.Revision(), BoundPort: b.Spec.Port}
-		if b.Spec.Port == 0 && previous.Spec.Port == 0 && b.Spec.Kind == "http" {
+		if b.Spec.Port == 0 && previous.Spec.Port == 0 {
 			next.BoundPort = previous.BoundPort
 		}
 	} else if !exists {
@@ -380,11 +381,9 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 		if err != nil {
 			return nil, err
 		}
-		item := app.Status{Session: s.Spec.Session, Kind: s.Spec.Kind, State: "stopped", Revision: s.Revision, Endpoint: "-"}
+		item := app.Status{Session: s.Spec.Session, State: "stopped", Revision: s.Revision, Endpoint: "-"}
 		if live {
 			item.State = "ready"
-		}
-		if live && s.Spec.Kind == "http" {
 			item.Endpoint = "http://" + s.addr()
 		}
 		items = append(items, item)

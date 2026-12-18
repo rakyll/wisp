@@ -3,9 +3,9 @@ package runner
 import (
 	"os"
 
+	"github.com/rakyll/wisp/internal/volume"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/experimental/sysfs"
-	"wasm-kube/internal/volume"
 )
 
 // Mount once per runner. Each fresh guest gets its own descriptor table

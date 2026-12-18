@@ -23,7 +23,6 @@ type Spec struct {
 	Filesystem Filesystem        `json:"filesystem" yaml:"filesystem"`
 	Session    string            `json:"session" yaml:"session"`
 	Module     string            `json:"module" yaml:"module"`
-	Kind       string            `json:"kind" yaml:"kind"`
 	Port       int               `json:"port" yaml:"port"`
 	Args       []string          `json:"args,omitempty" yaml:"args"`
 	Env        map[string]string `json:"env,omitempty" yaml:"env"`
@@ -62,9 +61,6 @@ func (s Spec) Validate() error {
 	if s.Module == "" {
 		return errors.New("module path is required")
 	}
-	if s.Kind != "http" && s.Kind != "worker" {
-		return errors.New("kind must be http or worker")
-	}
 	if s.Port != 0 && (s.Port < 1024 || s.Port > 65535) {
 		return errors.New("port must be zero or between 1024 and 65535")
 	}
@@ -85,7 +81,7 @@ func (s Spec) Validate() error {
 }
 
 func ReadSpec(path string) (Spec, error) {
-	s := Spec{Kind: "http"}
+	var s Spec
 	f, err := os.Open(path)
 	if err != nil {
 		return s, err
@@ -131,7 +127,6 @@ func Load(path string) (Bundle, error) {
 
 type Status struct {
 	Session  string `json:"session"`
-	Kind     string `json:"kind"`
 	State    string `json:"state"`
 	Endpoint string `json:"endpoint"`
 	Revision string `json:"revision"`

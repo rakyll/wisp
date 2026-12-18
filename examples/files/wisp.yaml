@@ -1,6 +1,5 @@
 session: files
 module: ./files.wasm
-kind: http
 filesystem:
   size: 1Gi
   persistent: true

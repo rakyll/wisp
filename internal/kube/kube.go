@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"wasm-kube/internal/app"
+	"github.com/rakyll/wisp/internal/app"
 )
 
 type Target struct {
@@ -89,11 +89,12 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 		if session == "" || m.Name != resource(session) {
 			continue
 		}
-		item := app.Status{Session: session, Kind: m.Annotations[kind], Revision: m.Annotations[revision], State: p.state(), Endpoint: "-"}
-		if item.Kind == "http" {
-			item.Endpoint = "http://" + m.Name + "." + t.Namespace + ".svc:" + m.Annotations[port]
-		}
-		items = append(items, item)
+		items = append(items, app.Status{
+			Session:  session,
+			Revision: m.Annotations[revision],
+			State:    p.state(),
+			Endpoint: "http://" + m.Name + "." + t.Namespace + ".svc:" + m.Annotations[port],
+		})
 	}
 	return items, nil
 }
@@ -155,8 +156,7 @@ func (t Target) Up(ctx context.Context, b app.Bundle) error {
 	if err != nil {
 		return err
 	}
-	service, err := t.owned(ctx, name, "service")
-	if err != nil {
+	if _, err = t.owned(ctx, name, "service"); err != nil {
 		return err
 	}
 	if b.Spec.Filesystem.Durable() {
@@ -168,18 +168,13 @@ func (t Target) Up(ctx context.Context, b app.Bundle) error {
 			return fmt.Errorf("session %s already has a different volume size or access mode", name)
 		}
 	}
-	// Apply the session's immutable module chunks and optional Service first.
+	// Apply the session's module chunks, storage and Service first.
 	data, err := encodeList(items[:len(items)-1])
 	if err != nil {
 		return err
 	}
 	if _, err = t.run(ctx, data, "apply", "--server-side", "--field-manager=wisp", "-f", "-"); err != nil {
 		return err
-	}
-	if b.Spec.Kind == "worker" && service != nil {
-		if _, err = t.run(ctx, nil, "delete", "service", "-l", selector(name)); err != nil {
-			return err
-		}
 	}
 	if old != nil && old.Metadata.Annotations[revision] == b.Revision() && old.image() == t.Image && old.Status.Phase != "Failed" && old.Status.Phase != "Succeeded" {
 		return nil
@@ -199,7 +194,7 @@ func (t Target) Restart(ctx context.Context, name string) error {
 	}
 	httpPort, err := strconv.Atoi(a[port])
 	t.Image = p.image()
-	if err != nil || httpPort < 1024 || httpPort > 65535 || t.Image == "" || len(a[revision]) != 16 || (a[kind] != "http" && a[kind] != "worker") {
+	if err != nil || httpPort < 1024 || httpPort > 65535 || t.Image == "" || len(a[revision]) != 16 {
 		return fmt.Errorf("invalid session metadata for %s", name)
 	}
 	durable, err := strconv.ParseBool(a[durableKey])
@@ -209,7 +204,7 @@ func (t Target) Restart(ctx context.Context, name string) error {
 	if _, err = (app.Filesystem{Size: a[capacityKey]}).Bytes(); err != nil {
 		return err
 	}
-	return t.start(ctx, name, t.sessionPod(name, a[kind], a[revision], httpPort, n, durable, a[capacityKey]), true)
+	return t.start(ctx, name, t.sessionPod(name, a[revision], httpPort, n, durable, a[capacityKey]), true)
 }
 
 func (t Target) Down(ctx context.Context, name string) error {

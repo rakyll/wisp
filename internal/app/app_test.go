@@ -37,7 +37,7 @@ func TestInitAndLoad(t *testing.T) {
 
 func TestManifest(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "spec.yaml")
-	for _, input := range []string{"session: ../demo", "session: " + strings.Repeat("a", 37), "kind: batch", "replicas: 1", "env: {WISP_SESSION: other}", "env: {WISP_METHOD: value}", "port: 80", "---\nsession: extra"} {
+	for _, input := range []string{"session: ../demo", "session: " + strings.Repeat("a", 37), "kind: http", "replicas: 1", "env: {WISP_SESSION: other}", "env: {WISP_METHOD: value}", "port: 80", "---\nsession: extra"} {
 		data := "session: demo\nmodule: file.wasm\n" + input
 		if strings.HasPrefix(input, "session:") {
 			data = "module: file.wasm\n" + input
@@ -53,7 +53,7 @@ func TestManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, err := ReadSpec(path)
-	if err != nil || s.Kind != "http" || s.Port != 0 {
+	if err != nil || s.Port != 0 {
 		t.Fatal(s, err)
 	}
 }

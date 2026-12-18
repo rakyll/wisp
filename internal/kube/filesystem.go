@@ -7,8 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"wasm-kube/internal/app"
-	"wasm-kube/internal/volume"
+	"github.com/rakyll/wisp/internal/app"
+	"github.com/rakyll/wisp/internal/volume"
 )
 
 func (t Target) Destroy(ctx context.Context, name string) error {

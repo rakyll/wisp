@@ -23,7 +23,7 @@ cleanup() {
 trap cleanup EXIT
 
 endpoint() {
-  wisp ps | awk -v session="$1" '$1 == session && $3 == "ready" {print $4}'
+  wisp ps | awk -v session="$1" '$1 == session && $2 == "ready" {print $3}'
 }
 request() {
   if [ "$target" = kube ]; then
@@ -58,10 +58,12 @@ other=$(endpoint "$b")
 wisp restart "$a"
 wisp wait "$a"
 test "$(request "$a" restarted)" = "$(printf '[%s] Received POST /inbox\nrestarted' "$a")"
-sed 's/kind: http/kind: worker/' "$manifest" > "$manifest.tmp"
-mv "$manifest.tmp" "$manifest"
-wisp up "$a" --wait
-test "$(endpoint "$a")" = '-'
+printf '\nport: 80\n' >> "$manifest"
+if wisp up "$a" --wait; then
+  echo "accepted an invalid port" >&2
+  exit 1
+fi
+test "$(request "$a" unchanged)" = "$(printf '[%s] Received POST /inbox\nunchanged' "$a")"
 wisp down "$a"
 test "$(endpoint "$b")" = "$other"
 test "$(request "$b" alive)" = "$(printf '[%s] Received POST /inbox\nalive' "$b")"

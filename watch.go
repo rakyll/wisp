@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"wasm-kube/internal/app"
+	"github.com/rakyll/wisp/internal/app"
 )
 
 // Watch the build output so guests can use any compiler or build tool.

@@ -1,6 +1,6 @@
 # Wisp
 
-**One named session runs one WASI workload, locally or on Kubernetes.**
+**Each named session serves one WASI module over HTTP, locally or on Kubernetes.**
 
 ![One Wisp session on a laptop or in a Kubernetes Pod](docs/targets.svg)
 
@@ -13,7 +13,7 @@ Wisp embeds [wazero](https://github.com/tetratelabs/wazero) in the same Go binar
 Install Wisp from the repository root with Go 1.25+ on macOS or Linux. The [starter module](internal/app/example.wat) comes with the CLI.
 
 ```sh
-go install ./cmd/wisp
+go install github.com/rakyll/wisp
 bin=$(go env GOBIN)
 export PATH="${bin:-$(go env GOPATH)/bin}:$PATH"
 
@@ -29,14 +29,13 @@ wisp ps
 ```yaml
 session: alice
 module: ./hello.wasm
-kind: http
 ```
 
 Use the loopback URLs in `ps` to send HTTP requests. Each session gets a free port by default.
 
 ```sh
-alice=$(wisp ps | awk '$1 == "alice" {print $4}')
-bob=$(wisp ps | awk '$1 == "bob" {print $4}')
+alice=$(wisp ps | awk '$1 == "alice" {print $3}')
+bob=$(wisp ps | awk '$1 == "bob" {print $3}')
 curl "$alice/"                 # Hello from Wisp!
 wisp restart alice
 wisp logs alice
@@ -76,7 +75,6 @@ The [files example](examples/files/main.go) saves POST bodies in `/workspace/mes
 ```yaml
 session: files
 module: ./files.wasm
-kind: http
 filesystem:
   size: 1Gi
   persistent: true
@@ -85,7 +83,7 @@ filesystem:
 ```sh
 GOOS=wasip1 GOARCH=wasm go build -o examples/files/files.wasm ./examples/files
 wisp up -F examples/files/wisp.yaml --wait
-url=$(wisp ps | awk '$1 == "files" {print $4}')
+url=$(wisp ps | awk '$1 == "files" {print $3}')
 curl -d "saved" "$url/"               # Hello files #1: saved
 wisp cat files:/workspace/message     # saved
 wisp restart files
@@ -133,7 +131,7 @@ wisp up bob --wait
 wisp ps
 ```
 
-The runner image includes the file transfer helper. File commands use `kubectl exec` and require permission to execute in the session Pod. HTTP sessions get a ClusterIP Service. To test `alice` from the laptop, run `kubectl --context kind-dev -n default port-forward service/wisp-alice 7183:http` in another terminal, then `curl http://127.0.0.1:7183/`. Stop the port-forward with Ctrl-C.
+The runner image includes the file transfer helper. File commands use `kubectl exec` and require permission to execute in the session Pod. Each session gets a ClusterIP Service. To test `alice` from the laptop, run `kubectl --context kind-dev -n default port-forward service/wisp-alice 7183:http` in another terminal, then `curl http://127.0.0.1:7183/`. Stop the port-forward with Ctrl-C.
 
 ```sh
 wisp down alice
@@ -145,12 +143,14 @@ For remote clusters, set `WISP_IMAGE` to a versioned runner image the nodes can 
 
 ## Guest interface
 
-Compile a WASI Preview 1 command exporting `_start()`. The [Go example](examples/echo/main.go) reads stdin and returns the session name, method, path and body.
+Compile a WASI Preview 1 command exporting `_start()`. Each session handles one HTTP request at a time with fresh guest memory. Wisp sends the request body to stdin, returns stdout as plain text and writes stderr to the session logs.
+
+The [Go example](examples/echo/main.go) reads stdin and returns the session name, method, path and body.
 
 ```sh
 GOOS=wasip1 GOARCH=wasm go build -o examples/echo/echo.wasm ./examples/echo
 wisp up alice -F examples/echo/wisp.yaml --wait
-url=$(wisp ps | awk '$1 == "alice" {print $4}')
+url=$(wisp ps | awk '$1 == "alice" {print $3}')
 curl -d "a message" "$url/inbox"
 # [alice] Received POST /inbox
 # a message
@@ -160,8 +160,6 @@ wisp down alice
 | Setting | Behavior |
 |---|---|
 | `session` | Default tenant name. Use 1–36 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit. |
-| `kind: http` | One invocation at a time, with fresh guest memory per request. Stdin carries the body, stdout becomes a plain-text response and stderr goes to logs. |
-| `kind: worker` | One background command with empty stdin. Both output streams go to logs. Exits trigger a restart after 1–30 seconds of backoff. |
 | `args`, `env` | Optional arguments and string map. The runner sets argv[0] and `WISP_SESSION` to the session name. HTTP also sets `WISP_METHOD`, `WISP_PATH` and `WISP_QUERY`. |
 | `port` | Optional HTTP port from 1024 to 65535. Omit for automatic local assignment and port 7183 inside each Pod. Explicit local ports must be unique. |
 
@@ -185,4 +183,4 @@ WISP_CONTEXT=kind-dev WISP_IMAGE=wisp:dev ./test/smoke.sh kube
 WISP_CONTEXT=kind-dev WISP_IMAGE=wisp:dev ./test/files.sh kube
 ```
 
-The [smoke test](test/smoke.sh) starts two sessions from one module, checks their identities and endpoints, restarts one, converts it to a worker and removes it while the other continues serving. The [filesystem test](test/files.sh) covers guest and CLI writes, snapshots, workspace isolation and volume lifetimes. Use a disposable cluster context for Kubernetes tests.
+The [smoke test](test/smoke.sh) starts two sessions from one module, checks their identities and endpoints, restarts one, verifies that an invalid port leaves it running and removes it while the other continues serving. The [filesystem test](test/files.sh) covers guest and CLI writes, snapshots, workspace isolation and volume lifetimes. Use a disposable cluster context for Kubernetes tests.
