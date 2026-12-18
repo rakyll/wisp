@@ -53,7 +53,7 @@ Use `-F path/to/wisp.yaml` to select a manifest. Module paths resolve relative t
 | `wisp validate alice` | Validate the manifest and compile the module offline. |
 | `wisp up alice --wait` | Start or update `alice` and wait up to two minutes for readiness. |
 | `wisp up alice --watch` | Watch the manifest and compiled module. Ctrl-C stops watching and leaves `alice` running. |
-| `wisp ps -o json` | List sessions, states, endpoints and revisions. Omit `-o json` for a table. |
+| `wisp ps` | List sessions on the current target with their state, endpoint and revision. |
 | `wisp logs alice -f` | Follow output from the runner for `alice`. |
 | `wisp restart alice` | Restart `alice` from its stored module and settings. |
 | `wisp wait alice` | Check the local runner or wait for Pod readiness. |
