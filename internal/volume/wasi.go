@@ -21,6 +21,18 @@ type guestFS struct {
 
 func (v *Volume) WASI() x.FS { return &guestFS{v: v} }
 
+var openFlags = [...]struct {
+	mask x.Oflag
+	bit  int
+}{
+	{mask: x.O_CREAT, bit: os.O_CREATE},
+	{mask: x.O_TRUNC, bit: os.O_TRUNC},
+	{mask: x.O_EXCL, bit: os.O_EXCL},
+	{mask: x.O_APPEND, bit: os.O_APPEND},
+	{mask: x.O_DIRECTORY, bit: unix.O_DIRECTORY},
+	{mask: x.O_SYNC, bit: os.O_SYNC},
+}
+
 func (g *guestFS) OpenFile(name string, flag x.Oflag, _ fs.FileMode) (x.File, x.Errno) {
 	name, err := clean(name)
 	if err != nil {
@@ -39,9 +51,9 @@ func (g *guestFS) OpenFile(name string, flag x.Oflag, _ fs.FileMode) (x.File, x.
 	default:
 		return nil, x.EINVAL
 	}
-	for mask, bit := range map[x.Oflag]int{x.O_CREAT: os.O_CREATE, x.O_TRUNC: os.O_TRUNC, x.O_EXCL: os.O_EXCL, x.O_APPEND: os.O_APPEND, x.O_DIRECTORY: unix.O_DIRECTORY, x.O_SYNC: os.O_SYNC} {
-		if flag&mask != 0 {
-			flags |= bit
+	for _, m := range openFlags {
+		if flag&m.mask != 0 {
+			flags |= m.bit
 		}
 	}
 	opened := &opener{v: g.v, flags: flags}
@@ -84,6 +96,7 @@ func (g *guestFS) Stat(name string) (sys.Stat_t, x.Errno) {
 	return sys.NewStat_t(info), 0
 }
 func (g *guestFS) Lstat(name string) (sys.Stat_t, x.Errno) { return g.Stat(name) }
+
 func (g *guestFS) Mkdir(name string, _ fs.FileMode) x.Errno {
 	name, err := clean(name)
 	if err != nil {
@@ -91,6 +104,7 @@ func (g *guestFS) Mkdir(name string, _ fs.FileMode) x.Errno {
 	}
 	return x.UnwrapOSError(g.v.mkdir(name))
 }
+
 func (g *guestFS) Rename(a, b string) x.Errno {
 	a, err := clean(a)
 	if err != nil || a == "." {
@@ -102,6 +116,7 @@ func (g *guestFS) Rename(a, b string) x.Errno {
 	}
 	return x.UnwrapOSError(g.v.exclusive(func() error { return g.v.root.Rename(a, b) }))
 }
+
 func (g *guestFS) remove(name string, dir bool) x.Errno {
 	name, err := clean(name)
 	if err != nil || name == "." {
@@ -121,6 +136,7 @@ func (g *guestFS) remove(name string, dir bool) x.Errno {
 		return g.v.root.Remove(name)
 	}))
 }
+
 func (g *guestFS) Rmdir(name string) x.Errno  { return g.remove(name, true) }
 func (g *guestFS) Unlink(name string) x.Errno { return g.remove(name, false) }
 
@@ -139,7 +155,8 @@ func (f *file) grow(offset, length int64, fn func() error) x.Errno {
 		if e != nil {
 			return e
 		}
-		if !st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+		stat, ok := st.Sys().(*syscall.Stat_t)
+		if !st.Mode().IsRegular() || !ok || stat.Nlink != 1 {
 			return fs.ErrPermission
 		}
 		if offset == -1 {
@@ -163,17 +180,29 @@ func (f *file) grow(offset, length int64, fn func() error) x.Errno {
 	return x.UnwrapOSError(err)
 }
 
-func (f *file) Write(p []byte) (n int, errno x.Errno) {
-	errno = f.grow(-1, int64(len(p)), func() error { var err error; n, err = f.f.Write(p); return err })
-	return
+func (f *file) Write(p []byte) (int, x.Errno) {
+	var n int
+	errno := f.grow(-1, int64(len(p)), func() error {
+		var err error
+		n, err = f.f.Write(p)
+		return err
+	})
+	return n, errno
 }
-func (f *file) Pwrite(p []byte, off int64) (n int, errno x.Errno) {
+
+func (f *file) Pwrite(p []byte, off int64) (int, x.Errno) {
 	if off < 0 || f.appendMode {
 		return 0, x.EINVAL
 	}
-	errno = f.grow(off, int64(len(p)), func() error { var err error; n, err = f.f.WriteAt(p, off); return err })
-	return
+	var n int
+	errno := f.grow(off, int64(len(p)), func() error {
+		var err error
+		n, err = f.f.WriteAt(p, off)
+		return err
+	})
+	return n, errno
 }
+
 func (f *file) Truncate(size int64) x.Errno {
 	return f.grow(0, size, func() error { return f.f.Truncate(size) })
 }

@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,7 +35,10 @@ func New() (Target, error) {
 		root = filepath.Join(home, ".wisp")
 	}
 	root, err := filepath.Abs(root)
-	return Target{filepath.Join(root, "sessions")}, err
+	if err != nil {
+		return Target{}, err
+	}
+	return Target{Root: filepath.Join(root, "sessions")}, nil
 }
 
 type state struct {
@@ -45,22 +50,25 @@ type state struct {
 func (s state) addr() string { return "127.0.0.1:" + strconv.Itoa(s.BoundPort) }
 
 func read(dir string) (state, error) {
-	var s state
 	data, err := os.ReadFile(filepath.Join(dir, "state.json"))
 	if err != nil {
-		return s, err
+		return state{}, err
 	}
-	if err = json.Unmarshal(data, &s); err != nil {
-		return s, err
+	var s state
+	if err := json.Unmarshal(data, &s); err != nil {
+		return state{}, err
 	}
 	if s.Spec.Session != filepath.Base(dir) || len(s.Revision) != 16 {
-		return s, errors.New("invalid session state")
+		return state{}, errors.New("invalid session state")
 	}
 	if _, err := strconv.ParseUint(s.Revision, 16, 64); err != nil {
-		return s, err
+		return state{}, err
 	}
 	// Older sessions must still be readable for listing, replacement and cleanup.
-	return s, app.Name(s.Spec.Session)
+	if err := app.Name(s.Spec.Session); err != nil {
+		return state{}, err
+	}
+	return s, nil
 }
 
 func save(dir string, s state) error {
@@ -93,7 +101,13 @@ func lock(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	for {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -111,19 +125,27 @@ func active(dir string) (bool, error) {
 	return false, f.Close()
 }
 
-func stop(dir string) error {
-	if err := os.Remove(filepath.Join(dir, "run")); err != nil && !os.IsNotExist(err) {
+func stop(ctx context.Context, dir string) error {
+	if err := os.Remove(filepath.Join(dir, "run")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		live, err := active(dir)
 		if err != nil || !live {
 			return err
 		}
-		time.Sleep(40 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			return errors.New("timed out stopping runner")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
 	}
-	return errors.New("timed out stopping runner")
 }
 
 func start(dir string) error {
@@ -141,7 +163,11 @@ func start(dir string) error {
 		return err
 	}
 	defer r.Close()
-	defer w.Close()
+	defer func() {
+		if w != nil {
+			_ = w.Close()
+		}
+	}()
 	if err = write(filepath.Join(dir, "run"), nil); err != nil {
 		return err
 	}
@@ -153,14 +179,19 @@ func start(dir string) error {
 	if err = cmd.Start(); err != nil {
 		return err
 	}
-	w.Close()
-	r.SetReadDeadline(time.Now().Add(60 * time.Second))
+	_ = w.Close()
+	w = nil
+	if err = r.SetReadDeadline(time.Now().Add(60 * time.Second)); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return err
+	}
 	line, err := bufio.NewReader(r).ReadString('\n')
 	if err != nil || line != "ready\n" {
-		cmd.Process.Kill()
-		cmd.Wait()
-		if line != "" {
-			return fmt.Errorf("runner startup: %s", line)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if msg := strings.TrimSpace(line); msg != "" {
+			return fmt.Errorf("runner startup: %s", msg)
 		}
 		return fmt.Errorf("runner startup: %w (see %s/output.log)", err, dir)
 	}
@@ -171,10 +202,12 @@ func start(dir string) error {
 func Serve(ctx context.Context, dir string) (err error) {
 	pipe := os.NewFile(3, "ready")
 	defer func() {
-		if err != nil {
-			fmt.Fprintln(pipe, err)
+		if pipe != nil {
+			if err != nil {
+				fmt.Fprintln(pipe, err)
+			}
+			_ = pipe.Close()
 		}
-		pipe.Close()
 	}()
 	f, err := lock(filepath.Join(dir, "alive.lock"))
 	if err != nil {
@@ -247,23 +280,26 @@ func Serve(ctx context.Context, dir string) (err error) {
 	if _, err = fmt.Fprintln(pipe, "ready"); err != nil {
 		return err
 	}
-	pipe.Close()
+	_ = pipe.Close()
+	pipe = nil
 	return engine.Run(ctx, ln)
 }
 
 func (t Target) Up(ctx context.Context, b app.Bundle) error {
-	return t.change(b.Spec.Session, &b, false, false)
+	return t.change(ctx, b.Spec.Session, &b, false, false)
 }
+
 func (t Target) Restart(ctx context.Context, name string) error {
-	return t.change(name, nil, true, false)
+	return t.change(ctx, name, nil, true, false)
 }
+
 func (t Target) Down(ctx context.Context, name string) error {
-	return t.change(name, nil, false, false)
+	return t.change(ctx, name, nil, false, false)
 }
 
 // Serialize changes, keep the last module until a replacement has started,
 // and restore the last session if binding or startup fails.
-func (t Target) change(name string, b *app.Bundle, restart, destroy bool) error {
+func (t Target) change(ctx context.Context, name string, b *app.Bundle, restart, destroy bool) error {
 	if err := app.Name(name); err != nil {
 		return err
 	}
@@ -278,12 +314,12 @@ func (t Target) change(name string, b *app.Bundle, restart, destroy bool) error 
 	dir := filepath.Join(t.Root, name)
 	previous, err := read(dir)
 	exists := err == nil
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if b == nil && !restart {
 		if exists {
-			if err = stop(dir); err != nil {
+			if err = stop(ctx, dir); err != nil {
 				return err
 			}
 			if err = os.RemoveAll(dir); err != nil {
@@ -328,7 +364,7 @@ func (t Target) change(name string, b *app.Bundle, restart, destroy bool) error 
 			return err
 		}
 	}
-	if err = stop(dir); err != nil {
+	if err = stop(ctx, dir); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, "state.json")
@@ -359,7 +395,7 @@ func (t Target) change(name string, b *app.Bundle, restart, destroy bool) error 
 func (t Target) List(ctx context.Context) ([]app.Status, error) {
 	items := []app.Status{}
 	dirs, err := os.ReadDir(t.Root)
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		return items, nil
 	}
 	if err != nil {
@@ -371,7 +407,7 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 		}
 		dir := filepath.Join(t.Root, d.Name())
 		s, err := read(dir)
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {

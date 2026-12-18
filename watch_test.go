@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,7 +29,8 @@ func TestWatch(t *testing.T) {
 				t.Fatal("missing manifest change")
 			}
 			// Append a custom section named x to change only the module.
-			return os.WriteFile(b.Spec.ModulePath(o.file), append(app.Example, 0, 3, 1, 'x', 1), 0600)
+			modified := slices.Concat(app.Example, []byte{0, 3, 1, 'x', 1})
+			return os.WriteFile(b.Spec.ModulePath(o.file), modified, 0600)
 		case 3:
 			if len(b.Wasm) != len(app.Example)+5 {
 				t.Fatal("missing wasm change")

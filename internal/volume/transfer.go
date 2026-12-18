@@ -169,7 +169,7 @@ func unpack(root *os.Root, dest string, in io.Reader, reserve reservation) error
 	directory := false
 	for i := 0; ; i++ {
 		h, err := tr.Next()
-		if err == io.EOF && i > 0 {
+		if errors.Is(err, io.EOF) && i > 0 {
 			return nil
 		}
 		if err != nil {
@@ -212,7 +212,7 @@ func unpack(root *os.Root, dest string, in io.Reader, reserve reservation) error
 
 func mkdirs(root *os.Root, name string, reserve reservation) error {
 	dir := "."
-	for _, part := range strings.Split(name, "/") {
+	for part := range strings.SplitSeq(name, "/") {
 		dir = path.Join(dir, part)
 		st, err := root.Lstat(dir)
 		if errors.Is(err, fs.ErrNotExist) {

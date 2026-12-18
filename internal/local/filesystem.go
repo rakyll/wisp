@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -21,7 +22,7 @@ func workspace(dir string, f app.Filesystem) string {
 }
 
 func (t Target) Destroy(ctx context.Context, name string) error {
-	return t.change(name, nil, false, true)
+	return t.change(ctx, name, nil, false, true)
 }
 
 func (t Target) Files(ctx context.Context, name, op, p string, in io.Reader, out io.Writer) error {
@@ -63,24 +64,28 @@ type claim struct {
 func claimDir(dir string) string { return filepath.Dir(workspace(dir, app.Filesystem{})) }
 
 func existingClaim(dir string) (claim, error) {
-	var c claim
 	base := claimDir(dir)
 	info, err := os.Lstat(base)
 	if err != nil {
-		return c, err
+		return claim{}, err
 	}
 	if !info.IsDir() {
-		return c, errors.New("invalid volume directory")
+		return claim{}, errors.New("invalid volume directory")
 	}
 	data, err := os.ReadFile(filepath.Join(base, "claim.json"))
+	var c claim
 	if err != nil || json.Unmarshal(data, &c) != nil || c.Session != filepath.Base(dir) {
-		return c, fmt.Errorf("unrecognized volume %q", base)
+		return claim{}, fmt.Errorf("unrecognized volume %q", base)
 	}
 	return c, nil
 }
 
 func ensureClaim(dir string, s app.Spec) error {
-	want := claim{s.Session, s.Filesystem.Capacity(), s.Filesystem.Mode()}
+	want := claim{
+		Session:    s.Session,
+		Size:       s.Filesystem.Capacity(),
+		AccessMode: s.Filesystem.Mode(),
+	}
 	got, err := existingClaim(dir)
 	if err == nil {
 		if got != want {
@@ -88,7 +93,7 @@ func ensureClaim(dir string, s app.Spec) error {
 		}
 		return nil
 	}
-	if !os.IsNotExist(err) {
+	if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	base := claimDir(dir)
@@ -98,16 +103,21 @@ func ensureClaim(dir string, s app.Spec) error {
 	if err = os.Mkdir(base, 0700); err != nil {
 		return err
 	}
-	data, _ := json.Marshal(want)
+	data, err := json.Marshal(want)
+	if err != nil {
+		_ = os.Remove(base)
+		return err
+	}
 	if err = write(filepath.Join(base, "claim.json"), data); err != nil {
-		os.Remove(base)
+		_ = os.Remove(base)
 		return err
 	}
 	return nil
 }
+
 func dropClaim(dir string) error {
 	if _, err := existingClaim(dir); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err

@@ -3,9 +3,10 @@ package runner
 import (
 	"os"
 
-	"github.com/rakyll/wisp/internal/volume"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/experimental/sysfs"
+
+	"github.com/rakyll/wisp/internal/volume"
 )
 
 // Mount once per runner. Each fresh guest gets its own descriptor table
@@ -27,7 +28,10 @@ func (e *Engine) Mount(workspace, scratch string) error {
 		work.Close()
 		return err
 	}
-	e.unmount = func() { tmp.Close(); work.Close() }
+	e.unmount = func() {
+		tmp.Close()
+		work.Close()
+	}
 	cfg := wazero.NewFSConfig().(sysfs.FSConfig).WithSysFSMount(work.WASI(), "/workspace")
 	e.fs = cfg.(sysfs.FSConfig).WithSysFSMount(tmp.WASI(), "/tmp")
 	return nil

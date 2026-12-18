@@ -15,12 +15,14 @@ type Filesystem struct {
 }
 
 func (f Filesystem) Durable() bool { return f.Persistent == nil || *f.Persistent }
+
 func (f Filesystem) Capacity() string {
 	if f.Size == "" {
 		return "1Gi"
 	}
 	return f.Size
 }
+
 func (f Filesystem) Mode() string {
 	if f.AccessMode == "" {
 		return "ReadWriteOnce"
@@ -33,10 +35,21 @@ var sizeRE = regexp.MustCompile("^([1-9][0-9]{0,11})(Ki|Mi|Gi|Ti)?$")
 func (f Filesystem) Bytes() (int64, error) {
 	m := sizeRE.FindStringSubmatch(f.Capacity())
 	if m != nil {
-		n, _ := strconv.ParseInt(m[1], 10, 64)
-		factor := map[string]int64{"": 1, "Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30, "Ti": 1 << 40}[m[2]]
-		if n <= (1<<50)/factor {
-			return n * factor, nil
+		if n, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			var factor int64 = 1
+			switch m[2] {
+			case "Ki":
+				factor = 1 << 10
+			case "Mi":
+				factor = 1 << 20
+			case "Gi":
+				factor = 1 << 30
+			case "Ti":
+				factor = 1 << 40
+			}
+			if n <= (1<<50)/factor {
+				return n * factor, nil
+			}
 		}
 	}
 	return 0, fmt.Errorf("invalid filesystem size %q (use bytes, Ki, Mi, Gi or Ti up to 1024Ti)", f.Size)

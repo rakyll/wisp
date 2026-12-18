@@ -6,7 +6,7 @@
 
 A session is the tenant. Its name selects a private runner, workspace, module snapshot, configuration, logs and HTTP endpoint. Two sessions can use the same Wasm file and evolve independently. Reapplying an unchanged session leaves it running. An update stops its runner before starting the replacement.
 
-Wisp embeds [wazero](https://github.com/tetratelabs/wazero) in the same Go binary on both targets. Each local session gets one process. Each Kubernetes session gets one standalone Pod.
+Wisp runs the same Go binary on both targets. Each local session gets one process. Each Kubernetes session gets one standalone Pod.
 
 ## First two sessions
 
@@ -63,7 +63,7 @@ Use `-F path/to/wisp.yaml` to select a manifest. Module paths resolve relative t
 
 ## Session filesystems
 
-Every session has its own WASI paths. An HTTP request starts with fresh guest memory and sees the files left by earlier requests.
+Every session has its own WASI paths.
 
 | Guest path | Access | Lifetime |
 |---|---|---|
@@ -141,31 +141,19 @@ unset WISP_TARGET WISP_CONTEXT WISP_NAMESPACE WISP_IMAGE
 
 For remote clusters, set `WISP_IMAGE` to a versioned runner image the nodes can pull. Wisp invokes `kubectl` using the current context and the `default` namespace unless configured otherwise. The namespace must already exist. Flags `--target`, `--context`, `--namespace` and `--image` override the corresponding environment variables. The default target is `local`.
 
-## Guest interface
+## Manifest
 
-Compile a WASI Preview 1 command exporting `_start()`. Each session handles one HTTP request at a time with fresh guest memory. Wisp sends the request body to stdin, returns stdout as plain text and writes stderr to the session logs.
-
-The [Go example](examples/echo/main.go) reads stdin and returns the session name, method, path and body.
-
-```sh
-GOOS=wasip1 GOARCH=wasm go build -o examples/echo/echo.wasm ./examples/echo
-wisp up alice -F examples/echo/wisp.yaml --wait
-url=$(wisp ps | awk '$1 == "alice" {print $3}')
-curl -d "a message" "$url/inbox"
-# [alice] Received POST /inbox
-# a message
-wisp down alice
-```
+Each Wisp app runs as a server inside its session and writes its output to the session logs. Configure the session in `wisp.yaml`:
 
 | Setting | Behavior |
 |---|---|
 | `session` | Default tenant name. Use 1–36 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit. |
-| `args`, `env` | Optional arguments and string map. The runner sets argv[0] and `WISP_SESSION` to the session name. HTTP also sets `WISP_METHOD`, `WISP_PATH` and `WISP_QUERY`. |
+| `args`, `env` | Optional arguments and string map. The runner sets `argv[0]` and `WISP_SESSION` to the session name. |
 | `port` | Optional HTTP port from 1024 to 65535. Omit for automatic local assignment and port 7183 inside each Pod. Explicit local ports must be unique. |
 
 ## Isolation and lifecycle
 
-- **Guest access** — Wisp restricts writable guest paths using [Go directory roots](https://go.dev/blog/osroot). Guests can access `/workspace`, `/tmp` and explicit environment variables. Outbound sockets are disabled. Each invocation has up to 256 MiB of linear memory. HTTP requests have a 30-second budget and an 8 MiB limit in each direction.
+- **Guest access** — Wisp restricts writable guest paths using [Go directory roots](https://go.dev/blog/osroot). Guests can access `/workspace`, `/tmp` and explicit environment variables. Outbound sockets are disabled. Each session has up to 256 MiB of linear memory.
 - **Local** — Runner state and logs live in `$WISP_HOME/sessions/<session>` under `~/.wisp` by default. Run `up` again after a reboot.
 - **Kubernetes** — The runner mounts its immutable ConfigMap chunks separately from guest storage and verifies the revision. Modules can be up to 32 MiB. Old chunks remain until `down`. The Pod runs without a service account token. If the Pod is deleted, run `up` again.
 - **Trust boundary** — Session names scope execution and lifecycle operations. Operators with access to the same local account or Kubernetes namespace can manage multiple sessions. HTTP endpoints have no built-in authentication. Use separate OS accounts or Kubernetes namespaces, RBAC and network policies for mutually untrusted operators. Keep secrets out of manifests and ConfigMaps.

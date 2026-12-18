@@ -48,7 +48,10 @@ func Open(dir string, limit int64) (*Volume, error) {
 	return &Volume{root: root, limit: limit, lock: lock}, nil
 }
 
-func (v *Volume) Close() { v.lock.Close(); v.root.Close() }
+func (v *Volume) Close() {
+	_ = v.lock.Close()
+	_ = v.root.Close()
+}
 
 // Guests and kubectl exec run in different processes. Serialize mutations
 // against the directory inode, keeping the lock outside the guest namespace.
@@ -56,10 +59,16 @@ func (v *Volume) exclusive(fn func() error) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	fd := int(v.lock.Fd())
-	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
-		return err
+	for {
+		err := unix.Flock(fd, unix.LOCK_EX)
+		if !errors.Is(err, unix.EINTR) {
+			if err != nil {
+				return err
+			}
+			break
+		}
 	}
-	defer unix.Flock(fd, unix.LOCK_UN)
+	defer func() { _ = unix.Flock(fd, unix.LOCK_UN) }()
 	return fn()
 }
 
@@ -70,7 +79,7 @@ func clean(name string) (string, error) {
 	if strings.ContainsAny(name, "\\\x00") || path.IsAbs(name) {
 		return "", fs.ErrPermission
 	}
-	for _, part := range strings.Split(name, "/") {
+	for part := range strings.SplitSeq(name, "/") {
 		if part == ".." {
 			return "", fs.ErrPermission
 		}
@@ -78,8 +87,10 @@ func clean(name string) (string, error) {
 	return path.Clean(name), nil
 }
 
-func (v *Volume) usage() (size int64, entries int, err error) {
-	err = fs.WalkDir(v.root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+func (v *Volume) usage() (int64, int, error) {
+	var size int64
+	var entries int
+	err := fs.WalkDir(v.root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -103,7 +114,10 @@ func (v *Volume) usage() (size int64, entries int, err error) {
 		size += st.Size()
 		return nil
 	})
-	return
+	if err != nil {
+		return 0, 0, err
+	}
+	return size, entries, nil
 }
 
 // Check logical file length, including sparse extensions. Host filesystem
@@ -142,8 +156,11 @@ func (v *Volume) open(name string, flags int) (*os.File, error) {
 			if err = v.reserve(0, true); err != nil {
 				return err
 			}
-		} else if !st.IsDir() && (!st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Nlink != 1) {
-			return fs.ErrPermission
+		} else if !st.IsDir() {
+			stat, ok := st.Sys().(*syscall.Stat_t)
+			if !st.Mode().IsRegular() || !ok || stat.Nlink != 1 {
+				return fs.ErrPermission
+			}
 		}
 		f, err = v.root.OpenFile(name, flags|unix.O_NOFOLLOW, 0600)
 		return err

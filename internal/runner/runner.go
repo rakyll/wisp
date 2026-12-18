@@ -69,31 +69,47 @@ func (e *Engine) compile(ctx context.Context, data []byte) error {
 }
 
 func (e *Engine) Close() {
-	e.rt.Close(context.Background())
+	_ = e.rt.Close(context.Background())
 	if e.unmount != nil {
 		e.unmount()
 	}
 }
 
 func (e *Engine) invoke(ctx context.Context, in io.Reader, out io.Writer, request *http.Request) error {
-	cfg := wazero.NewModuleConfig().WithName("").WithEnv("WISP_SESSION", e.spec.Session).WithArgs(append([]string{e.spec.Session}, e.spec.Args...)...).
-		WithStdin(in).WithStdout(out).WithStderr(os.Stderr).WithRandSource(rand.Reader).
-		WithSysWalltime().WithSysNanotime().WithNanosleep(func(ns int64) {
-		select {
-		case <-time.After(time.Duration(ns)):
-		case <-ctx.Done():
-		}
-	})
+	cfg := wazero.NewModuleConfig().
+		WithName("").
+		WithEnv("WISP_SESSION", e.spec.Session).
+		WithArgs(append([]string{e.spec.Session}, e.spec.Args...)...).
+		WithStdin(in).
+		WithStdout(out).
+		WithStderr(os.Stderr).
+		WithRandSource(rand.Reader).
+		WithSysWalltime().
+		WithSysNanotime().
+		WithNanosleep(func(ns int64) {
+			if ns <= 0 {
+				return
+			}
+			timer := time.NewTimer(time.Duration(ns))
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+			}
+		})
 	if e.fs != nil {
 		cfg = cfg.WithFSConfig(e.fs).WithEnv("PWD", "/workspace").WithEnv("TMPDIR", "/tmp")
 	}
 	for k, v := range e.spec.Env {
 		cfg = cfg.WithEnv(k, v)
 	}
-	cfg = cfg.WithEnv("WISP_METHOD", request.Method).WithEnv("WISP_PATH", request.URL.EscapedPath()).WithEnv("WISP_QUERY", request.URL.RawQuery)
+	cfg = cfg.
+		WithEnv("WISP_METHOD", request.Method).
+		WithEnv("WISP_PATH", request.URL.EscapedPath()).
+		WithEnv("WISP_QUERY", request.URL.RawQuery)
 	instance, err := e.rt.InstantiateModule(ctx, e.code, cfg)
 	if instance != nil {
-		instance.Close(ctx)
+		_ = instance.Close(context.Background())
 	}
 	var exit *sys.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 0 {
@@ -132,7 +148,12 @@ func (e *Engine) handler() http.Handler {
 		}
 		in, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIO))
 		if err != nil {
-			http.Error(w, "invalid body or over 8 MiB", http.StatusRequestEntityTooLarge)
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body exceeds 8 MiB", http.StatusRequestEntityTooLarge)
+			} else {
+				http.Error(w, "invalid request body", http.StatusBadRequest)
+			}
 			return
 		}
 		var out output
@@ -145,14 +166,22 @@ func (e *Engine) handler() http.Handler {
 		log.Printf("%s %q 200 %d bytes", r.Method, r.URL.EscapedPath(), out.buf.Len())
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Write(out.buf.Bytes())
+		if _, err := w.Write(out.buf.Bytes()); err != nil {
+			log.Printf("%s %q write failed: %v", r.Method, r.URL.EscapedPath(), err)
+		}
 	})
 }
 
 func (e *Engine) Run(ctx context.Context, ln net.Listener) error {
 	log.Printf("starting session %s", e.spec.Session)
-	srv := http.Server{Handler: e.handler(), ReadTimeout: 30 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
-	stop := context.AfterFunc(ctx, func() { srv.Close() })
+	srv := http.Server{
+		Handler:      e.handler(),
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 35 * time.Second,
+		IdleTimeout:  60 * time.Second,
+		BaseContext:  func(net.Listener) context.Context { return ctx },
+	}
+	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
 	err := srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {

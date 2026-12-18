@@ -71,5 +71,5 @@ func stat(path string) stamp {
 	if err != nil {
 		return stamp{}
 	}
-	return stamp{info.ModTime(), info.Size()}
+	return stamp{mtime: info.ModTime(), size: info.Size()}
 }

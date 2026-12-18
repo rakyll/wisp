@@ -1,6 +1,8 @@
 package local
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,7 +57,7 @@ func TestRetainedVolume(t *testing.T) {
 	if err := target.Destroy(t.Context(), "a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(claimDir(dir)); !os.IsNotExist(err) {
+	if _, err := os.Stat(claimDir(dir)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal("claim survived destroy")
 	}
 	if err := os.MkdirAll(claimDir(dir), 0700); err != nil {
@@ -82,7 +84,7 @@ func TestInvalidPortCanBeRemovedButNotRestarted(t *testing.T) {
 	if err := target.Down(t.Context(), "legacy"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal("legacy session was not removed")
 	}
 }

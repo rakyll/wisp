@@ -1,13 +1,15 @@
+// Command wisp runs isolated HTTP sessions with WASI modules locally or on Kubernetes.
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/signal"
-	"sort"
+	"slices"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -76,7 +78,10 @@ func (o *options) backend() (app.Target, error) {
 
 func (o *options) name(args []string) (string, error) {
 	if len(args) > 0 {
-		return args[0], app.Name(args[0])
+		if err := app.Name(args[0]); err != nil {
+			return "", err
+		}
+		return args[0], nil
 	}
 	s, err := app.ReadSpec(o.file)
 	if err != nil {
@@ -88,14 +93,14 @@ func (o *options) name(args []string) (string, error) {
 func (o *options) bundle(ctx context.Context) (app.Bundle, error) {
 	b, err := app.Load(o.file)
 	if err != nil {
-		return b, err
+		return app.Bundle{}, err
 	}
 	if o.override != "" {
 		b.Spec.Session = o.override
 	}
 	e, err := runner.Compile(ctx, b)
 	if err != nil {
-		return b, err
+		return app.Bundle{}, err
 	}
 	e.Close()
 	return b, nil
@@ -104,8 +109,9 @@ func (o *options) bundle(ctx context.Context) (app.Bundle, error) {
 func cli() *cobra.Command {
 	o := &options{}
 	root := &cobra.Command{
-		Use: "wisp", Short: "Run isolated HTTP sessions with WASI modules locally or on Kubernetes",
-		Long: "Run isolated HTTP sessions with WASI modules locally or on Kubernetes.\nEach named session runs one module. Omit SESSION to use the manifest default.",
+		Use:   "wisp",
+		Short: "Run isolated HTTP sessions with WASI modules locally or on Kubernetes",
+		Long:  "Run isolated HTTP sessions with WASI modules locally or on Kubernetes.\nEach named session runs one module. Omit SESSION to use the manifest default.",
 		Example: `  wisp init hello
   wisp up
   wisp ps
@@ -115,7 +121,8 @@ func cli() *cobra.Command {
 
   wisp up --target kube --image registry.example.com/wisp:v1 --wait
   wisp ps --target kube`,
-		SilenceUsage: true, SilenceErrors: true,
+		SilenceUsage:  true,
+		SilenceErrors: true,
 	}
 	flags := root.PersistentFlags()
 	flags.StringVarP(&o.file, "file", "F", "wisp.yaml", "session manifest")
@@ -125,7 +132,12 @@ func cli() *cobra.Command {
 	flags.StringVar(&o.k.Image, "image", os.Getenv("WISP_IMAGE"), "runner image for kube up and render (WISP_IMAGE)")
 
 	add := func(use, description string, args cobra.PositionalArgs, run func(context.Context, []string) error) *cobra.Command {
-		cmd := &cobra.Command{Use: use, Short: description, Args: args, RunE: func(cmd *cobra.Command, a []string) error { return run(cmd.Context(), a) }}
+		cmd := &cobra.Command{
+			Use:   use,
+			Short: description,
+			Args:  args,
+			RunE:  func(cmd *cobra.Command, a []string) error { return run(cmd.Context(), a) },
+		}
 		root.AddCommand(cmd)
 		return cmd
 	}
@@ -207,7 +219,9 @@ func cli() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		sort.Slice(items, func(i, j int) bool { return items[i].Session < items[j].Session })
+		slices.SortFunc(items, func(a, b app.Status) int {
+			return cmp.Compare(a.Session, b.Session)
+		})
 		if format == "json" {
 			return json.NewEncoder(os.Stdout).Encode(items)
 		}
@@ -215,9 +229,13 @@ func cli() *cobra.Command {
 			return errors.New("output must be table or json")
 		}
 		w := tabwriter.NewWriter(os.Stdout, 0, 4, 3, ' ', 0)
-		fmt.Fprintln(w, "SESSION\tSTATE\tENDPOINT\tREVISION")
+		if _, err := fmt.Fprintln(w, "SESSION\tSTATE\tENDPOINT\tREVISION"); err != nil {
+			return err
+		}
 		for _, s := range items {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Session, s.State, s.Endpoint, s.Revision)
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", s.Session, s.State, s.Endpoint, s.Revision); err != nil {
+				return err
+			}
 		}
 		return w.Flush()
 	})

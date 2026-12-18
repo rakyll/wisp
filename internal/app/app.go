@@ -74,28 +74,35 @@ func (s Spec) Validate() error {
 			return errors.New("arguments cannot contain NUL")
 		}
 	}
-	if data, _ := json.Marshal(s); len(data) > 64<<10 {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	if len(data) > 64<<10 {
 		return errors.New("configuration exceeds 64 KiB")
 	}
 	return nil
 }
 
 func ReadSpec(path string) (Spec, error) {
-	var s Spec
 	f, err := os.Open(path)
 	if err != nil {
-		return s, err
+		return Spec{}, err
 	}
 	defer f.Close()
 	d := yaml.NewDecoder(f)
 	d.KnownFields(true)
-	if err = d.Decode(&s); err != nil {
-		return s, fmt.Errorf("%s: %w", path, err)
+	var s Spec
+	if err := d.Decode(&s); err != nil {
+		return Spec{}, fmt.Errorf("%s: %w", path, err)
 	}
-	if d.Decode(new(any)) != io.EOF {
-		return s, errors.New("expected one YAML document")
+	if err := d.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return Spec{}, errors.New("expected one YAML document")
 	}
-	return s, s.Validate()
+	if err := s.Validate(); err != nil {
+		return Spec{}, err
+	}
+	return s, nil
 }
 
 func (s Spec) ModulePath(path string) string {
@@ -122,7 +129,7 @@ func Load(path string) (Bundle, error) {
 	if len(data) > MaxModule {
 		return Bundle{}, errors.New("module exceeds 32 MiB")
 	}
-	return Bundle{s, data}, nil
+	return Bundle{Spec: s, Wasm: data}, nil
 }
 
 type Status struct {

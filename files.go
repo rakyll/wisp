@@ -9,46 +9,55 @@ import (
 	"os"
 	"strings"
 
+	"github.com/spf13/cobra"
+
 	"github.com/rakyll/wisp/internal/app"
 	"github.com/rakyll/wisp/internal/volume"
-	"github.com/spf13/cobra"
 )
 
-func remote(arg string) (session, name string, err error) {
+func remote(arg string) (string, string, error) {
 	session, p, ok := strings.Cut(arg, ":")
 	if !ok || (p != "/workspace" && !strings.HasPrefix(p, "/workspace/")) {
 		return "", "", fmt.Errorf("expected SESSION:/workspace/path, got %q", arg)
 	}
-	if err = app.Name(session); err != nil {
-		return
+	if err := app.Name(session); err != nil {
+		return "", "", err
 	}
-	name = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(p, "/workspace"), "/"), "/")
+	name := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(p, "/workspace"), "/"), "/")
 	if name == "" {
 		name = "."
 	}
 	if !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00") {
-		err = fmt.Errorf("invalid workspace path %q", p)
+		return "", "", fmt.Errorf("invalid workspace path %q", p)
 	}
-	return
+	return session, name, nil
 }
 
 func (o *options) fileCommands(root *cobra.Command) {
 	add := func(use, desc string, n int, fn func(context.Context, app.Target, []string) error) {
-		root.AddCommand(&cobra.Command{Use: use, Short: desc, Args: cobra.ExactArgs(n), RunE: func(cmd *cobra.Command, args []string) error {
-			t, err := o.backend()
-			if err != nil {
-				return err
-			}
-			return fn(cmd.Context(), t, args)
-		}})
+		root.AddCommand(&cobra.Command{
+			Use:   use,
+			Short: desc,
+			Args:  cobra.ExactArgs(n),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				t, err := o.backend()
+				if err != nil {
+					return err
+				}
+				return fn(cmd.Context(), t, args)
+			},
+		})
 	}
-	for op, desc := range map[string]string{"ls": "List workspace files", "cat": "Print a workspace file"} {
-		add(op+" SESSION:/workspace/path", desc, 1, func(ctx context.Context, t app.Target, a []string) error {
+	for _, cmd := range []struct{ op, desc string }{
+		{op: "ls", desc: "List workspace files"},
+		{op: "cat", desc: "Print a workspace file"},
+	} {
+		add(cmd.op+" SESSION:/workspace/path", cmd.desc, 1, func(ctx context.Context, t app.Target, a []string) error {
 			session, p, err := remote(a[0])
 			if err != nil {
 				return err
 			}
-			return t.Files(ctx, session, op, p, nil, os.Stdout)
+			return t.Files(ctx, session, cmd.op, p, nil, os.Stdout)
 		})
 	}
 	add("du SESSION", "Show workspace usage and quota", 1, func(ctx context.Context, t app.Target, a []string) error {

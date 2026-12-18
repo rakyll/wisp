@@ -192,8 +192,8 @@ func (t Target) Restart(ctx context.Context, name string) error {
 	if err != nil || n < 1 || n > (app.MaxModule+app.ChunkSize-1)/app.ChunkSize {
 		return fmt.Errorf("invalid module chunks for %s", name)
 	}
-	httpPort, err := strconv.Atoi(a[port])
 	t.Image = p.image()
+	httpPort, err := strconv.Atoi(a[port])
 	if err != nil || httpPort < 1024 || httpPort > 65535 || t.Image == "" || len(a[revision]) != 16 {
 		return fmt.Errorf("invalid session metadata for %s", name)
 	}

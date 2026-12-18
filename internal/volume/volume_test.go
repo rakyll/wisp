@@ -105,7 +105,7 @@ func TestConcurrentQuota(t *testing.T) {
 				return
 			}
 			defer f.Close()
-			f.Write([]byte("012345"))
+			_, _ = f.Write([]byte("012345"))
 		})
 	}
 	wg.Wait()

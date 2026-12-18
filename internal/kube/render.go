@@ -30,6 +30,7 @@ const (
 )
 
 func resource(name string) string { return "wisp-" + name }
+
 func selector(name string) string {
 	s := managed + "=wisp"
 	if name != "" {
@@ -71,7 +72,10 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 	}
 	s := b.Spec
 	rev := b.Revision()
-	specJSON, _ := json.Marshal(s)
+	specJSON, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
 	var items []object
 	for i, offset := 0, 0; offset < len(b.Wasm); i, offset = i+1, offset+app.ChunkSize {
 		chunk := b.Wasm[offset:min(offset+app.ChunkSize, len(b.Wasm))]
@@ -79,7 +83,13 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 		if i == 0 {
 			data["spec.json"] = specJSON
 		}
-		items = append(items, object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": t.meta(s.Session, chunkName(s.Session, rev, i)), "immutable": true, "binaryData": data})
+		items = append(items, object{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata":   t.meta(s.Session, chunkName(s.Session, rev, i)),
+			"immutable":  true,
+			"binaryData": data,
+		})
 	}
 	p := podPort(s.Port)
 	storage := s.Filesystem
@@ -87,12 +97,24 @@ func (t Target) resources(b app.Bundle) ([]object, error) {
 	if storage.Durable() {
 		meta := t.meta(s.Session, resource(s.Session))
 		meta["annotations"] = object{capacityKey: storage.Capacity()}
-		items = append(items, object{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": meta,
-			"spec": object{"accessModes": []string{storage.Mode()}, "resources": object{"requests": object{"storage": storage.Capacity()}}}})
+		items = append(items, object{
+			"apiVersion": "v1",
+			"kind":       "PersistentVolumeClaim",
+			"metadata":   meta,
+			"spec": object{
+				"accessModes": []string{storage.Mode()},
+				"resources":   object{"requests": object{"storage": storage.Capacity()}},
+			},
+		})
 	}
 	items = append(items, object{
-		"apiVersion": "v1", "kind": "Service", "metadata": t.meta(s.Session, resource(s.Session)),
-		"spec": object{"selector": labels(s.Session), "ports": []object{{"name": "http", "port": p, "targetPort": "http"}}},
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   t.meta(s.Session, resource(s.Session)),
+		"spec": object{
+			"selector": labels(s.Session),
+			"ports":    []object{{"name": "http", "port": p, "targetPort": "http"}},
+		},
 	})
 	return append(items, pod), nil
 }
@@ -107,21 +129,52 @@ func (t Target) sessionPod(session, rev string, p, count int, durable bool, size
 		work = object{"name": "workspace", "persistentVolumeClaim": object{"claimName": resource(session)}}
 	}
 	container := object{
-		"name": "runner", "image": t.Image, "args": []string{"__pod", mount, rev},
-		"volumeMounts":    []object{{"name": "bundle", "mountPath": mount, "readOnly": true}, {"name": "workspace", "mountPath": "/data"}, {"name": "scratch", "mountPath": "/tmp"}},
-		"securityContext": object{"runAsNonRoot": true, "runAsUser": 65532, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": object{"drop": []string{"ALL"}}},
+		"name":  "runner",
+		"image": t.Image,
+		"args":  []string{"__pod", mount, rev},
+		"ports": []object{{"name": "http", "containerPort": p}},
+		"readinessProbe": object{
+			"tcpSocket":     object{"port": "http"},
+			"periodSeconds": 2,
+		},
+		"volumeMounts": []object{
+			{"name": "bundle", "mountPath": mount, "readOnly": true},
+			{"name": "workspace", "mountPath": "/data"},
+			{"name": "scratch", "mountPath": "/tmp"},
+		},
+		"securityContext": object{
+			"runAsNonRoot":             true,
+			"runAsUser":                65532,
+			"allowPrivilegeEscalation": false,
+			"readOnlyRootFilesystem":   true,
+			"capabilities":             object{"drop": []string{"ALL"}},
+		},
 	}
-	container["ports"] = []object{{"name": "http", "containerPort": p}}
-	container["readinessProbe"] = object{"tcpSocket": object{"port": "http"}, "periodSeconds": 2}
 	meta := t.meta(session, resource(session))
-	meta["annotations"] = object{revision: rev, port: strconv.Itoa(p), parts: strconv.Itoa(count), durableKey: strconv.FormatBool(durable), capacityKey: size}
+	meta["annotations"] = object{
+		revision:    rev,
+		port:        strconv.Itoa(p),
+		parts:       strconv.Itoa(count),
+		durableKey:  strconv.FormatBool(durable),
+		capacityKey: size,
+	}
 	return object{
-		"apiVersion": "v1", "kind": "Pod", "metadata": meta,
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   meta,
 		"spec": object{
-			"automountServiceAccountToken": false, "enableServiceLinks": false,
-			"securityContext": object{"fsGroup": 65532, "seccompProfile": object{"type": "RuntimeDefault"}},
-			"containers":      []object{container},
-			"volumes":         []object{{"name": "bundle", "projected": object{"sources": sources}}, work, {"name": "scratch", "emptyDir": object{"sizeLimit": "64Mi"}}},
+			"automountServiceAccountToken": false,
+			"enableServiceLinks":           false,
+			"securityContext": object{
+				"fsGroup":        65532,
+				"seccompProfile": object{"type": "RuntimeDefault"},
+			},
+			"containers": []object{container},
+			"volumes": []object{
+				{"name": "bundle", "projected": object{"sources": sources}},
+				work,
+				{"name": "scratch", "emptyDir": object{"sizeLimit": "64Mi"}},
+			},
 		},
 	}
 }
@@ -139,33 +192,33 @@ func encodeList(items []object) ([]byte, error) {
 }
 
 func loadPod(dir, expected string) (app.Bundle, error) {
-	var b app.Bundle
 	data, err := os.ReadFile(filepath.Join(dir, "spec.json"))
 	if err != nil {
-		return b, err
+		return app.Bundle{}, err
 	}
-	if err = json.Unmarshal(data, &b.Spec); err != nil {
-		return b, err
+	var b app.Bundle
+	if err := json.Unmarshal(data, &b.Spec); err != nil {
+		return app.Bundle{}, err
 	}
-	if err = b.Spec.Validate(); err != nil {
-		return b, err
+	if err := b.Spec.Validate(); err != nil {
+		return app.Bundle{}, err
 	}
 	files, err := filepath.Glob(filepath.Join(dir, "module.*"))
 	if err != nil {
-		return b, err
+		return app.Bundle{}, err
 	}
 	for _, file := range files {
 		part, err := os.ReadFile(file)
 		if err != nil {
-			return b, err
+			return app.Bundle{}, err
 		}
 		if len(b.Wasm)+len(part) > app.MaxModule {
-			return b, errors.New("oversized bundle")
+			return app.Bundle{}, errors.New("oversized bundle")
 		}
 		b.Wasm = append(b.Wasm, part...)
 	}
 	if len(b.Wasm) == 0 || b.Revision() != expected {
-		return b, errors.New("bundle checksum mismatch")
+		return app.Bundle{}, errors.New("bundle checksum mismatch")
 	}
 	return b, nil
 }
