@@ -18,7 +18,7 @@ bin=$(go env GOBIN)
 export PATH="${bin:-$(go env GOPATH)/bin}:$PATH"
 
 wisp init alice
-wisp check
+wisp validate
 wisp up --wait
 wisp up bob --wait
 wisp ps
@@ -51,7 +51,7 @@ Use `-F path/to/wisp.yaml` to select a manifest. Module paths resolve relative t
 
 | Command | Effect |
 |---|---|
-| `wisp check alice` | Validate the manifest and compile the module offline. |
+| `wisp validate alice` | Validate the manifest and compile the module offline. |
 | `wisp up alice --wait` | Start or update `alice` and wait up to two minutes for readiness. |
 | `wisp up alice --watch` | Watch the manifest and compiled module. Ctrl-C stops watching and leaves `alice` running. |
 | `wisp ps -o json` | List sessions, states, endpoints and revisions. Omit `-o json` for a table. |
@@ -70,9 +70,8 @@ Every session has its own WASI paths. An HTTP request starts with fresh guest me
 |---|---|---|
 | `/workspace` | Read and write | Persistent by default. Reused by `restart` and by `up` after `down`. |
 | `/tmp` | Read and write | 64 MiB of scratch space. A new local runner or Pod starts empty. |
-| `/assets` | Read only | Text files from the manifest, tied to the module revision. |
 
-The [files example](examples/files/main.go) saves POST bodies in `/workspace/message`, reads a greeting from `/assets` and increments a counter in `/tmp`.
+The [files example](examples/files/main.go) saves POST bodies in `/workspace/message` and increments a counter in `/tmp`.
 
 ```yaml
 session: files
@@ -81,8 +80,6 @@ kind: http
 filesystem:
   size: 1Gi
   persistent: true
-  assets:
-    greeting: Hello
 ```
 
 ```sh
@@ -111,11 +108,11 @@ File commands require a running session. For a stopped session, run `wisp up` wi
 | `wisp restore alice.tar bob` | Import a snapshot into an empty running workspace. |
 | `wisp clone alice bob` | Copy Alice's workspace into Bob's empty running workspace. Both sessions keep their own modules and settings. |
 
-Snapshots contain regular files and directories. They exclude guest memory, logs, scratch space and assets. Clone uses a temporary local archive. Directory transfers replace matching files one at a time, so an interrupted transfer can leave completed files in place. Wisp rejects links and paths that leave the workspace.
+Snapshots contain regular files and directories. They exclude guest memory, logs and scratch space. Clone uses a temporary local archive. Directory transfers replace matching files one at a time, so an interrupted transfer can leave completed files in place. Wisp rejects links and paths that leave the workspace.
 
 ### Storage settings
 
-- `filesystem.size` defaults to `1Gi`. Specify whole bytes or use `Ki`, `Mi`, `Gi` or `Ti`. Wisp checks logical file sizes and limits each writable tree to 16,384 entries. Inline assets share the 64 KiB manifest configuration budget.
+- `filesystem.size` defaults to `1Gi`. Specify whole bytes or use `Ki`, `Mi`, `Gi` or `Ti`. Wisp checks logical file sizes and limits each writable tree to 16,384 entries.
 - `filesystem.persistent: false` gives the session a disposable workspace. Replacing the runner discards its contents. Switching to disposable storage leaves any existing persistent volume detached.
 - Local persistent files live in `$WISP_HOME/volumes/<session>/workspace`. Kubernetes uses a [PersistentVolumeClaim](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) named `wisp-<session>` in the selected namespace. The cluster needs a default StorageClass or a matching volume. The default `filesystem.accessMode` is `ReadWriteOnce`. Use `ReadWriteOncePod` with a compatible CSI driver to restrict the claim to one Pod. Disposable storage uses `emptyDir`.
 - Wisp requires the original size and access mode when reusing a claim. To migrate, snapshot the workspace and restore into a new session. **`destroy` also removes retained storage after `down`.** The Kubernetes storage provider's reclaim policy governs the underlying disk. Local and Kubernetes volumes are separate. Use a snapshot to transfer data between targets.
@@ -170,7 +167,7 @@ wisp down alice
 
 ## Isolation and lifecycle
 
-- **Guest access** — Wisp restricts writable guest paths using [Go directory roots](https://go.dev/blog/osroot). Guests receive only the three configured mounts, explicit environment variables and no outbound sockets. Each invocation has up to 256 MiB of linear memory. HTTP requests have a 30-second budget and an 8 MiB limit in each direction.
+- **Guest access** — Wisp restricts writable guest paths using [Go directory roots](https://go.dev/blog/osroot). Guests can access `/workspace`, `/tmp` and explicit environment variables. Outbound sockets are disabled. Each invocation has up to 256 MiB of linear memory. HTTP requests have a 30-second budget and an 8 MiB limit in each direction.
 - **Local** — Runner state and logs live in `$WISP_HOME/sessions/<session>` under `~/.wisp` by default. Run `up` again after a reboot.
 - **Kubernetes** — The runner mounts its immutable ConfigMap chunks separately from guest storage and verifies the revision. Modules can be up to 32 MiB. Old chunks remain until `down`. The Pod runs without a service account token. If the Pod is deleted, run `up` again.
 - **Trust boundary** — Session names scope execution and lifecycle operations. Operators with access to the same local account or Kubernetes namespace can manage multiple sessions. HTTP endpoints have no built-in authentication. Use separate OS accounts or Kubernetes namespaces, RBAC and network policies for mutually untrusted operators. Keep secrets out of manifests and ConfigMaps.

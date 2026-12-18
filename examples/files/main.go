@@ -15,9 +15,8 @@ func check(err error) {
 		panic(err)
 	}
 }
+
 func main() {
-	prefix, err := os.ReadFile("/assets/greeting")
-	check(err)
 	previous, err := os.ReadFile("/tmp/count")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		panic(err)
@@ -35,5 +34,5 @@ func main() {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		panic(err)
 	}
-	fmt.Printf("%s %s #%d: %s\n", prefix, os.Getenv("WISP_SESSION"), count, value)
+	fmt.Printf("Hello %s #%d: %s\n", os.Getenv("WISP_SESSION"), count, value)
 }

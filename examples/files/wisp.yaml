@@ -4,5 +4,3 @@ kind: http
 filesystem:
   size: 1Gi
   persistent: true
-  assets:
-    greeting: Hello

@@ -150,7 +150,7 @@ func cli() *cobra.Command {
 		}
 		return nil
 	}
-	add("check [SESSION]", "Validate the manifest and compile the module offline", sessionArg, func(ctx context.Context, a []string) error {
+	add("validate [SESSION]", "Validate the manifest and compile the module offline", sessionArg, func(ctx context.Context, a []string) error {
 		b, err := o.bundle(ctx)
 		if err != nil {
 			return err

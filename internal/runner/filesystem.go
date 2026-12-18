@@ -2,7 +2,6 @@ package runner
 
 import (
 	"os"
-	"testing/fstest"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/experimental/sysfs"
@@ -29,12 +28,7 @@ func (e *Engine) Mount(workspace, scratch string) error {
 		return err
 	}
 	e.unmount = func() { tmp.Close(); work.Close() }
-	assets := fstest.MapFS{}
-	for name, text := range e.spec.Filesystem.Assets {
-		assets[name] = &fstest.MapFile{Data: []byte(text), Mode: 0444}
-	}
 	cfg := wazero.NewFSConfig().(sysfs.FSConfig).WithSysFSMount(work.WASI(), "/workspace")
-	cfg = cfg.(sysfs.FSConfig).WithSysFSMount(tmp.WASI(), "/tmp")
-	e.fs = cfg.(sysfs.FSConfig).WithSysFSMount(&sysfs.ReadFS{FS: &sysfs.AdaptFS{FS: assets}}, "/assets")
+	e.fs = cfg.(sysfs.FSConfig).WithSysFSMount(tmp.WASI(), "/tmp")
 	return nil
 }

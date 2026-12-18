@@ -2,19 +2,16 @@ package app
 
 import (
 	"fmt"
-	"io/fs"
 	"regexp"
 	"strconv"
-	"strings"
 )
 
 // A nil Persistent uses durable storage. The pointer distinguishes omission
 // from an explicit request for a workspace tied to the runner's lifetime.
 type Filesystem struct {
-	Size       string            `json:"size,omitempty" yaml:"size"`
-	Persistent *bool             `json:"persistent,omitempty" yaml:"persistent"`
-	AccessMode string            `json:"accessMode,omitempty" yaml:"accessMode"`
-	Assets     map[string]string `json:"assets,omitempty" yaml:"assets"`
+	Size       string `json:"size,omitempty" yaml:"size"`
+	Persistent *bool  `json:"persistent,omitempty" yaml:"persistent"`
+	AccessMode string `json:"accessMode,omitempty" yaml:"accessMode"`
 }
 
 func (f Filesystem) Durable() bool { return f.Persistent == nil || *f.Persistent }
@@ -51,18 +48,6 @@ func (f Filesystem) validate() error {
 	}
 	if f.Mode() != "ReadWriteOnce" && f.Mode() != "ReadWriteOncePod" {
 		return fmt.Errorf("unsupported filesystem accessMode %q", f.Mode())
-	}
-	for name := range f.Assets {
-		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00") {
-			return fmt.Errorf("invalid asset path %q", name)
-		}
-		for i, c := range name {
-			if c == '/' {
-				if _, ok := f.Assets[name[:i]]; ok {
-					return fmt.Errorf("asset %q is also a directory", name[:i])
-				}
-			}
-		}
 	}
 	return nil
 }

@@ -40,7 +40,7 @@ request() {
   fi
 }
 wisp init "$a"
-wisp check
+wisp validate
 wisp up --wait
 test "$(request "$a")" = 'Hello from Wisp!'
 

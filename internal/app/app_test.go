@@ -67,7 +67,6 @@ func TestStorageConfig(t *testing.T) {
 	}
 	for _, invalid := range []Filesystem{
 		{Size: "0"}, {Size: "-1"}, {Size: "99999999999Ti"}, {Size: "1.2Gi"}, {AccessMode: "ReadWriteMany"},
-		{Assets: map[string]string{"../secret": "bad"}}, {Assets: map[string]string{"x": "bad", "x/y": "bad"}},
 	} {
 		if invalid.validate() == nil {
 			t.Errorf("accepted %+v", invalid)
