@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -236,10 +235,5 @@ func Serve(ctx context.Context, dir, expected string) error {
 	if err = engine.Mount("/data/workspace", "/tmp"); err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(podPort(b.Spec.Port)))
-	if err != nil {
-		return err
-	}
-	defer ln.Close()
-	return engine.Run(ctx, ln)
+	return engine.Run(ctx, "", podPort(b.Spec.Port), nil)
 }

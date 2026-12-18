@@ -1,76 +1,105 @@
-// Command files is a WASI guest that persists POST bodies in /workspace,
-// returns the last value on GET, and counts requests in /tmp.
-// Build with: GOOS=wasip1 GOARCH=wasm go build -o files.wasm .
+// Files persists POST bodies in /workspace/message and counts requests in /tmp/count.
 package main
 
 import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 )
 
 const (
-	countPath   = "/tmp/count"
-	messagePath = "/workspace/message"
+	countFile   = "/tmp/count"
+	messageFile = "/workspace/message"
 )
 
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	ln, err := listen()
+	if err != nil {
+		log.Fatal(err)
 	}
-}
 
-func run() error {
-	count, err := nextCount()
-	if err != nil {
-		return err
-	}
-	value, err := readOrUpdateMessage()
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Printf("Hello %s #%d: %s\n", os.Getenv("WISP_SESSION"), count, value)
-	return err
-}
+	session := os.Getenv("WISP_SESSION")
+	var mu sync.Mutex
 
-func nextCount() (int, error) {
-	var count int
-	data, err := os.ReadFile(countPath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return 0, err
-		}
-	} else if s := strings.TrimSpace(string(data)); s != "" {
-		count, err = strconv.Atoi(s)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		count, err := bumpCount()
 		if err != nil {
-			return 0, fmt.Errorf("parse %s: %w", countPath, err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
-	}
-	count++
-	if err := os.WriteFile(countPath, []byte(strconv.Itoa(count)), 0o600); err != nil {
+		msg, err := os.ReadFile(messageFile)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintf(w, "Hello %s #%d: %s\n", session, count, msg)
+	})
+	mux.HandleFunc("POST /", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		count, err := bumpCount()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := os.WriteFile(messageFile, body, 0o600); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintf(w, "Hello %s #%d: %s\n", session, count, body)
+	})
+
+	srv := &http.Server{Handler: mux}
+	log.Fatal(srv.Serve(ln))
+}
+
+func bumpCount() (int, error) {
+	var n int
+	data, err := os.ReadFile(countFile)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return 0, err
 	}
-	return count, nil
+	if s := strings.TrimSpace(string(data)); s != "" {
+		n, err = strconv.Atoi(s)
+		if err != nil {
+			return 0, err
+		}
+	}
+	n++
+	return n, os.WriteFile(countFile, []byte(strconv.Itoa(n)), 0o600)
 }
 
-func readOrUpdateMessage() ([]byte, error) {
-	if os.Getenv("WISP_METHOD") == "POST" {
-		body, err := io.ReadAll(os.Stdin)
+func listen() (net.Listener, error) {
+	if s := os.Getenv("WISP_LISTEN_FD"); s != "" {
+		fd, err := strconv.Atoi(s)
 		if err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(messagePath, body, 0o600); err != nil {
+		if err := syscall.SetNonblock(fd, true); err != nil {
 			return nil, err
 		}
-		return body, nil
+		f := os.NewFile(uintptr(fd), "listener")
+		defer f.Close()
+		return net.FileListener(f)
 	}
-	value, err := os.ReadFile(messagePath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	return value, nil
+	return net.Listen("tcp", ":8080")
 }

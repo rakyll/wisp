@@ -1,30 +1,51 @@
-// Command echo is a WASI guest that prints request metadata and echoes stdin.
-// Build with: GOOS=wasip1 GOARCH=wasm go build -o echo.wasm .
+// Echo returns request metadata and echoes the request body.
 package main
 
 import (
 	"fmt"
 	"io"
+	"log"
+	"net"
+	"net/http"
 	"os"
+	"strconv"
+	"syscall"
 )
 
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	ln, err := listen()
+	if err != nil {
+		log.Fatal(err)
 	}
+
+	session := os.Getenv("WISP_SESSION")
+	greeting := os.Getenv("GREETING")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		log.Printf("%s %s", r.Method, r.URL.Path)
+		fmt.Fprintf(w, "[%s] %s %s %s\n", session, greeting, r.Method, r.URL.Path)
+		if _, err := io.Copy(w, r.Body); err != nil {
+			log.Printf("echo: %v", err)
+		}
+	})
+
+	srv := &http.Server{Handler: mux}
+	log.Fatal(srv.Serve(ln))
 }
 
-func run() error {
-	_, err := fmt.Printf("[%s] %s %s %s\n",
-		os.Getenv("WISP_SESSION"),
-		os.Getenv("GREETING"),
-		os.Getenv("WISP_METHOD"),
-		os.Getenv("WISP_PATH"),
-	)
-	if err != nil {
-		return err
+func listen() (net.Listener, error) {
+	if s := os.Getenv("WISP_LISTEN_FD"); s != "" {
+		fd, err := strconv.Atoi(s)
+		if err != nil {
+			return nil, err
+		}
+		if err := syscall.SetNonblock(fd, true); err != nil {
+			return nil, err
+		}
+		f := os.NewFile(uintptr(fd), "listener")
+		defer f.Close()
+		return net.FileListener(f)
 	}
-	_, err = io.Copy(os.Stdout, os.Stdin)
-	return err
+	return net.Listen("tcp", ":8080")
 }

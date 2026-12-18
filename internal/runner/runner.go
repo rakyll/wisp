@@ -1,21 +1,22 @@
-// Package runner hosts the same WASI Preview 1 commands locally and in pods.
+// Package runner hosts WASI Preview 1 HTTP servers locally and in pods.
 package runner
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"slices"
+	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental/sock"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 	"github.com/tetratelabs/wazero/sys"
 
@@ -23,11 +24,12 @@ import (
 )
 
 type Engine struct {
-	fs      wazero.FSConfig
-	unmount func()
-	spec    app.Spec
-	rt      wazero.Runtime
-	code    wazero.CompiledModule
+	fs       wazero.FSConfig
+	preopens int
+	unmount  func()
+	spec     app.Spec
+	rt       wazero.Runtime
+	code     wazero.CompiledModule
 }
 
 func Compile(ctx context.Context, b app.Bundle) (*Engine, error) {
@@ -75,13 +77,20 @@ func (e *Engine) Close() {
 	}
 }
 
-func (e *Engine) invoke(ctx context.Context, in io.Reader, out io.Writer, request *http.Request) error {
+func (e *Engine) moduleConfig(ctx context.Context) wazero.ModuleConfig {
+	// wazero's poll_oneoff sleeps for the full clock timeout even when a
+	// non-blocking socket subscription is present. Cap individual sleeps so
+	// Go's WASI netpoller wakes promptly for incoming connections while still
+	// respecting timers via SysNanotime and avoiding busy spinning.
+	const maxPollSleep = 5 * time.Millisecond
+
 	cfg := wazero.NewModuleConfig().
 		WithName("").
+		WithStartFunctions().
 		WithEnv("WISP_SESSION", e.spec.Session).
+		WithEnv("WISP_LISTEN_FD", strconv.Itoa(3+e.preopens)).
 		WithArgs(append([]string{e.spec.Session}, e.spec.Args...)...).
-		WithStdin(in).
-		WithStdout(out).
+		WithStdout(os.Stdout).
 		WithStderr(os.Stderr).
 		WithRandSource(rand.Reader).
 		WithSysWalltime().
@@ -90,7 +99,8 @@ func (e *Engine) invoke(ctx context.Context, in io.Reader, out io.Writer, reques
 			if ns <= 0 {
 				return
 			}
-			timer := time.NewTimer(time.Duration(ns))
+			d := min(time.Duration(ns), maxPollSleep)
+			timer := time.NewTimer(d)
 			defer timer.Stop()
 			select {
 			case <-timer.C:
@@ -103,88 +113,72 @@ func (e *Engine) invoke(ctx context.Context, in io.Reader, out io.Writer, reques
 	for k, v := range e.spec.Env {
 		cfg = cfg.WithEnv(k, v)
 	}
-	cfg = cfg.
-		WithEnv("WISP_METHOD", request.Method).
-		WithEnv("WISP_PATH", request.URL.EscapedPath()).
-		WithEnv("WISP_QUERY", request.URL.RawQuery)
-	instance, err := e.rt.InstantiateModule(ctx, e.code, cfg)
-	if instance != nil {
-		_ = instance.Close(context.Background())
+	return cfg
+}
+
+func freePort(host string) (int, error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		return 0, err
+	}
+	return port, nil
+}
+
+func (e *Engine) instantiate(ctx context.Context, host string, port int) (api.Module, int, error) {
+	attempts := 1
+	if port == 0 {
+		attempts = 8
+	}
+	cfg := e.moduleConfig(ctx)
+	var lastErr error
+	for range attempts {
+		bound := port
+		if port == 0 {
+			var err error
+			bound, err = freePort(host)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		sockCtx := sock.WithConfig(ctx, sock.NewConfig().WithTCPListener(host, bound))
+		mod, err := e.rt.InstantiateModule(sockCtx, e.code, cfg)
+		if err == nil {
+			return mod, bound, nil
+		}
+		lastErr = err
+		if port != 0 || !errors.Is(err, syscall.EADDRINUSE) {
+			break
+		}
+	}
+	return nil, 0, lastErr
+}
+
+// Run pre-opens a TCP listener on host:port, notifies onReady with the bound
+// port, and runs the guest server until ctx is cancelled or the module exits.
+func (e *Engine) Run(ctx context.Context, host string, port int, onReady func(int) error) error {
+	log.Printf("starting session %s", e.spec.Session)
+	mod, bound, err := e.instantiate(ctx, host, port)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = mod.Close(context.Background()) }()
+
+	if onReady != nil {
+		if err := onReady(bound); err != nil {
+			return err
+		}
+	}
+
+	_, err = mod.ExportedFunction("_start").Call(ctx)
+	if ctx.Err() != nil {
+		return nil
 	}
 	var exit *sys.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 0 {
-		return nil
-	}
-	return err
-}
-
-const maxIO = 8 << 20
-
-type output struct {
-	buf      bytes.Buffer
-	overflow bool
-}
-
-func (o *output) Write(p []byte) (int, error) {
-	if o.buf.Len()+len(p) > maxIO {
-		o.overflow = true
-		return 0, errors.New("response exceeds 8 MiB")
-	}
-	return o.buf.Write(p)
-}
-
-// Each session admits one invocation at a time with private memory and descriptors.
-func (e *Engine) handler() http.Handler {
-	slots := make(chan struct{}, 1)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		case <-ctx.Done():
-			http.Error(w, "busy", http.StatusServiceUnavailable)
-			return
-		}
-		in, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIO))
-		if err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				http.Error(w, "request body exceeds 8 MiB", http.StatusRequestEntityTooLarge)
-			} else {
-				http.Error(w, "invalid request body", http.StatusBadRequest)
-			}
-			return
-		}
-		var out output
-		err = e.invoke(ctx, bytes.NewReader(in), &out, r)
-		if err != nil || out.overflow {
-			log.Printf("%s %q failed: %v (output overflow=%t)", r.Method, r.URL.EscapedPath(), err, out.overflow)
-			http.Error(w, "wasm invocation failed", http.StatusBadGateway)
-			return
-		}
-		log.Printf("%s %q 200 %d bytes", r.Method, r.URL.EscapedPath(), out.buf.Len())
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if _, err := w.Write(out.buf.Bytes()); err != nil {
-			log.Printf("%s %q write failed: %v", r.Method, r.URL.EscapedPath(), err)
-		}
-	})
-}
-
-func (e *Engine) Run(ctx context.Context, ln net.Listener) error {
-	log.Printf("starting session %s", e.spec.Session)
-	srv := http.Server{
-		Handler:      e.handler(),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 35 * time.Second,
-		IdleTimeout:  60 * time.Second,
-		BaseContext:  func(net.Listener) context.Context { return ctx },
-	}
-	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
-	defer stop()
-	err := srv.Serve(ln)
-	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err

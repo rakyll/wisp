@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -249,17 +248,6 @@ func Serve(ctx context.Context, dir string) (err error) {
 	if err = engine.Mount(dataDir, scratch); err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", s.addr())
-	if err != nil {
-		return err
-	}
-	defer ln.Close()
-	if s.BoundPort == 0 {
-		s.BoundPort = ln.Addr().(*net.TCPAddr).Port
-		if err = save(dir, s); err != nil {
-			return err
-		}
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -277,12 +265,20 @@ func Serve(ctx context.Context, dir string) (err error) {
 			}
 		}
 	}()
-	if _, err = fmt.Fprintln(pipe, "ready"); err != nil {
-		return err
-	}
-	_ = pipe.Close()
-	pipe = nil
-	return engine.Run(ctx, ln)
+	return engine.Run(ctx, "127.0.0.1", s.BoundPort, func(port int) error {
+		if s.BoundPort == 0 {
+			s.BoundPort = port
+			if err := save(dir, s); err != nil {
+				return err
+			}
+		}
+		if _, err := fmt.Fprintln(pipe, "ready"); err != nil {
+			return err
+		}
+		_ = pipe.Close()
+		pipe = nil
+		return nil
+	})
 }
 
 func (t Target) Up(ctx context.Context, b app.Bundle) error {

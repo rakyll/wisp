@@ -148,7 +148,7 @@ Each Wisp app runs as a server inside its session and writes its output to the s
 | Setting | Behavior |
 |---|---|
 | `session` | Default tenant name. Use 1–36 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit. |
-| `args`, `env` | Optional arguments and string map. The runner sets `argv[0]` and `WISP_SESSION` to the session name. |
+| `args`, `env` | Optional arguments and string map. The runner sets `argv[0]` and `WISP_SESSION` to the session name, and `WISP_LISTEN_FD` to the pre-opened TCP listener descriptor. |
 | `port` | Optional HTTP port from 1024 to 65535. Omit for automatic local assignment and port 7183 inside each Pod. Explicit local ports must be unique. |
 
 ## Isolation and lifecycle

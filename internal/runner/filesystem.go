@@ -34,5 +34,6 @@ func (e *Engine) Mount(workspace, scratch string) error {
 	}
 	cfg := wazero.NewFSConfig().(sysfs.FSConfig).WithSysFSMount(work.WASI(), "/workspace")
 	e.fs = cfg.(sysfs.FSConfig).WithSysFSMount(tmp.WASI(), "/tmp")
+	e.preopens = 2
 	return nil
 }
