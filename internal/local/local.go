@@ -135,11 +135,15 @@ func active(dir string) (bool, error) {
 }
 
 func stop(ctx context.Context, dir string) error {
+	if f, err := os.OpenFile(filepath.Join(dir, "stop"), os.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
+		_, _ = f.Write([]byte{1})
+		_ = f.Close()
+	}
 	if err := os.Remove(filepath.Join(dir, "run")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	ticker := time.NewTicker(40 * time.Millisecond)
+	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		live, err := active(dir)
@@ -177,9 +181,6 @@ func start(dir string) error {
 			_ = w.Close()
 		}
 	}()
-	if err = writeFileAtomic(filepath.Join(dir, "run"), nil); err != nil {
-		return err
-	}
 	cmd := exec.Command(exe, "__local", dir)
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -251,22 +252,28 @@ func Serve(ctx context.Context, dir string) (err error) {
 	if err = engine.Mount(filepath.Join(volumeDir(dir), "workspace"), scratch); err != nil {
 		return err
 	}
+	stopPath := filepath.Join(dir, "stop")
+	_ = os.Remove(stopPath)
+	if err = unix.Mkfifo(stopPath, 0o600); err != nil {
+		return err
+	}
+	defer os.Remove(stopPath)
+	stopFIFO, err := os.OpenFile(stopPath, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer stopFIFO.Close()
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	unblock := context.AfterFunc(ctx, func() {
+		_, _ = stopFIFO.Write([]byte{0})
+	})
+	defer unblock()
 	go func() {
-		ticker := time.NewTicker(150 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if _, err := os.Stat(filepath.Join(dir, "run")); err != nil {
-					cancel()
-					return
-				}
-			}
-		}
+		var buf [1]byte
+		_, _ = stopFIFO.Read(buf[:])
+		cancel()
 	}()
 	return engine.Run(ctx, "127.0.0.1", s.BoundPorts, func(ports map[string]int) error {
 		if !maps.Equal(s.BoundPorts, ports) {

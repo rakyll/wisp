@@ -13,6 +13,22 @@ import (
 	"strings"
 )
 
+type writerOnly struct{ io.Writer }
+
+func copyN(dst io.Writer, src io.Reader, n int64, buf []byte) error {
+	if n == 0 {
+		return nil
+	}
+	written, err := io.CopyBuffer(writerOnly{dst}, io.LimitReader(src, n), buf)
+	if err != nil {
+		return err
+	}
+	if written != n {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
 func cleanWorkspacePath(name string) (string, error) {
 	if name == "" || name == "." {
 		return ".", nil
@@ -60,6 +76,7 @@ func packRoot(root *os.Root, name string, out io.Writer) error {
 		return fmt.Errorf("cannot copy link %q", name)
 	}
 	tw := tar.NewWriter(out)
+	buf := make([]byte, 64<<10)
 	err = fs.WalkDir(root.FS(), name, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -103,8 +120,7 @@ func packRoot(root *os.Root, name string, out io.Writer) error {
 			return err
 		}
 		defer f.Close()
-		_, err = io.CopyN(tw, f, info.Size())
-		return err
+		return copyN(tw, f, info.Size(), buf)
 	})
 	if err != nil {
 		return err
@@ -136,7 +152,7 @@ func Unpack(dir, dest string, in io.Reader, emptyOnly bool) error {
 			return errors.New("destination workspace is not empty")
 		}
 	}
-	return unpackRoot(root, dest, in)
+	return unpackRoot(root, dest, in, emptyOnly)
 }
 
 // UnpackLocal extracts a tar archive into a local file or directory path.
@@ -157,11 +173,24 @@ func UnpackLocal(dest string, in io.Reader) error {
 		return err
 	}
 	defer root.Close()
-	return unpackRoot(root, base, in)
+	return unpackRoot(root, base, in, false)
 }
 
-func unpackRoot(root *os.Root, dest string, in io.Reader) error {
+func unpackRoot(root *os.Root, dest string, in io.Reader, direct bool) error {
 	tr := tar.NewReader(in)
+	buf := make([]byte, 64<<10)
+	seenDirs := map[string]struct{}{".": {}}
+	ensureDir := func(dir string) error {
+		if _, ok := seenDirs[dir]; ok {
+			return nil
+		}
+		if err := root.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		seenDirs[dir] = struct{}{}
+		return nil
+	}
+
 	directory := false
 	for i := 0; ; i++ {
 		h, err := tr.Next()
@@ -195,25 +224,38 @@ func unpackRoot(root *os.Root, dest string, in io.Reader) error {
 			target = path.Join(dest, h.Name)
 		}
 		if h.Typeflag == tar.TypeDir {
-			if target != "." {
-				if err := root.MkdirAll(target, 0o700); err != nil {
-					return err
-				}
+			if err := ensureDir(target); err != nil {
+				return err
 			}
 			continue
 		}
-		if parent := path.Dir(target); parent != "." {
-			if err := root.MkdirAll(parent, 0o700); err != nil {
-				return err
-			}
+		if err := ensureDir(path.Dir(target)); err != nil {
+			return err
 		}
-		if err := writeRootFile(root, target, h.Size, tr); err != nil {
+		if direct {
+			err = writeRootFileDirect(root, target, h.Size, tr, buf)
+		} else {
+			err = writeRootFileAtomic(root, target, h.Size, tr, buf)
+		}
+		if err != nil {
 			return err
 		}
 	}
 }
 
-func writeRootFile(root *os.Root, name string, size int64, r io.Reader) error {
+func writeRootFileDirect(root *os.Root, name string, size int64, r io.Reader, buf []byte) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	err = copyN(f, r, size, buf)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func writeRootFileAtomic(root *os.Root, name string, size int64, r io.Reader, buf []byte) error {
 	if st, err := root.Lstat(name); err == nil && !st.Mode().IsRegular() {
 		return fmt.Errorf("refusing to replace %q", name)
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -225,7 +267,7 @@ func writeRootFile(root *os.Root, name string, size int64, r io.Reader) error {
 		return err
 	}
 	defer func() { _ = root.Remove(tmp) }()
-	_, err = io.CopyN(f, r, size)
+	err = copyN(f, r, size, buf)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
