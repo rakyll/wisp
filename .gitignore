@@ -1,0 +1,4 @@
+/wisp
+/bin/
+.DS_Store
+/examples/echo/echo.wasm

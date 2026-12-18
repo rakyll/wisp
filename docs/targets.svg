@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="232" viewBox="0 0 920 232" role="img" aria-labelledby="title desc">
+  <title id="title">One Wasm session, two targets</title>
+  <desc id="desc">Wisp sends the same manifest and module to a local runner or a Kubernetes Pod. Both return Hello from Wisp.</desc>
+  <rect width="920" height="232" fill="#111821" rx="12"/>
+  <g fill="none" stroke="#4f6377" stroke-width="2">
+    <path d="M232 116H268Q280 116 280 104V76Q280 64 292 64H320M280 116V156Q280 168 292 168H320"/>
+    <path d="M596 64H624Q636 64 636 76V156Q636 168 624 168H596M636 116H674"/>
+    <path d="M314 58l6 6-6 6m0 92 6 6-6 6m354-58 6 6-6 6"/>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="16" fill="#f1f4fa">
+    <rect x="26" y="69" width="206" height="94" fill="#1e2a39" rx="8"/>
+    <text x="47" y="108">wisp.yaml</text>
+    <text x="47" y="136" fill="#a9bed2">hello.wasm</text>
+    <rect x="322" y="22" width="274" height="84" fill="#193638" rx="8"/>
+    <text x="341" y="57" fill="#8ae6c4">wisp up alice -t local</text>
+    <text x="341" y="83" font-size="14">Loopback · WASI runner</text>
+    <rect x="322" y="126" width="274" height="84" fill="#1b2f49" rx="8"/>
+    <text x="341" y="161" fill="#96c8ff">wisp up alice -t kube</text>
+    <text x="341" y="187" font-size="14">Service · one runner Pod</text>
+    <rect x="676" y="69" width="218" height="94" fill="#1e2a39" rx="8"/>
+    <text x="696" y="108" fill="#a9bed2">HTTP 200 OK</text>
+    <text x="696" y="136">Hello from Wisp!</text>
+  </g>
+</svg>

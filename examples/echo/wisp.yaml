@@ -1,0 +1,5 @@
+session: echo
+module: ./echo.wasm
+kind: http
+env:
+  GREETING: "Received"

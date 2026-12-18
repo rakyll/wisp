@@ -1,0 +1,184 @@
+// Package kube translates a Wisp bundle to standard Kubernetes resources.
+package kube
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"wasm-kube/internal/app"
+	"wasm-kube/internal/runner"
+)
+
+type object = map[string]any
+
+const (
+	managed    = "app.kubernetes.io/managed-by"
+	sessionKey = "wisp.sh/session"
+	parts      = "wisp.sh/parts"
+	revision   = "wisp.sh/revision"
+	kind       = "wisp.sh/kind"
+	port       = "wisp.sh/port"
+	mount      = "/bundle"
+)
+
+func resource(name string) string { return "wisp-" + name }
+func selector(name string) string {
+	s := managed + "=wisp"
+	if name != "" {
+		s += "," + sessionKey + "=" + name
+	}
+	return s
+}
+
+func labels(session string) map[string]string {
+	return map[string]string{managed: "wisp", sessionKey: session}
+}
+
+func (t Target) meta(session, id string) object {
+	return object{"name": id, "namespace": t.Namespace, "labels": labels(session)}
+}
+
+func chunkName(session, rev string, i int) string {
+	return fmt.Sprintf("%s-%s-%02d", resource(session), rev, i)
+}
+
+func podPort(p int) int {
+	if p == 0 {
+		return 7183
+	}
+	return p
+}
+
+// Immutable chunks let a session restart from its saved code without the
+// original build directory. Each session has a single, stable Pod name.
+func (t Target) resources(b app.Bundle) ([]object, error) {
+	if t.Image == "" || strings.ContainsAny(t.Image, " \t\r\n") {
+		return nil, errors.New("provide the Wisp runner image with --image or WISP_IMAGE")
+	}
+	if err := b.Spec.Validate(); err != nil {
+		return nil, err
+	}
+	if len(b.Wasm) == 0 || len(b.Wasm) > app.MaxModule {
+		return nil, errors.New("invalid module size")
+	}
+	s := b.Spec
+	rev := b.Revision()
+	specJSON, _ := json.Marshal(s)
+	var items []object
+	for i, offset := 0, 0; offset < len(b.Wasm); i, offset = i+1, offset+app.ChunkSize {
+		chunk := b.Wasm[offset:min(offset+app.ChunkSize, len(b.Wasm))]
+		data := object{fmt.Sprintf("module.%02d", i): chunk}
+		if i == 0 {
+			data["spec.json"] = specJSON
+		}
+		items = append(items, object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": t.meta(s.Session, chunkName(s.Session, rev, i)), "immutable": true, "binaryData": data})
+	}
+	p := podPort(s.Port)
+	pod := t.sessionPod(s.Session, s.Kind, rev, p, len(items))
+	if s.Kind == "http" {
+		items = append(items, object{
+			"apiVersion": "v1", "kind": "Service", "metadata": t.meta(s.Session, resource(s.Session)),
+			"spec": object{"selector": labels(s.Session), "ports": []object{{"name": "http", "port": p, "targetPort": "http"}}},
+		})
+	}
+	return append(items, pod), nil
+}
+
+func (t Target) sessionPod(session, mode, rev string, p, count int) object {
+	sources := make([]object, count)
+	for i := range sources {
+		sources[i] = object{"configMap": object{"name": chunkName(session, rev, i)}}
+	}
+	container := object{
+		"name": "runner", "image": t.Image, "args": []string{"__pod", mount, rev},
+		"volumeMounts":    []object{{"name": "bundle", "mountPath": mount, "readOnly": true}},
+		"securityContext": object{"runAsNonRoot": true, "runAsUser": 65532, "allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": object{"drop": []string{"ALL"}}},
+	}
+	if mode == "http" {
+		container["ports"] = []object{{"name": "http", "containerPort": p}}
+		container["readinessProbe"] = object{"tcpSocket": object{"port": "http"}, "periodSeconds": 2}
+	}
+	meta := t.meta(session, resource(session))
+	meta["annotations"] = object{revision: rev, kind: mode, port: strconv.Itoa(p), parts: strconv.Itoa(count)}
+	return object{
+		"apiVersion": "v1", "kind": "Pod", "metadata": meta,
+		"spec": object{
+			"automountServiceAccountToken": false, "enableServiceLinks": false,
+			"securityContext": object{"seccompProfile": object{"type": "RuntimeDefault"}},
+			"containers":      []object{container},
+			"volumes":         []object{{"name": "bundle", "projected": object{"sources": sources}}},
+		},
+	}
+}
+
+func (t Target) Render(b app.Bundle) ([]byte, error) {
+	items, err := t.resources(b)
+	if err != nil {
+		return nil, err
+	}
+	return encodeList(items)
+}
+
+func encodeList(items []object) ([]byte, error) {
+	return json.MarshalIndent(object{"apiVersion": "v1", "kind": "List", "items": items}, "", "  ")
+}
+
+func loadPod(dir, expected string) (app.Bundle, error) {
+	var b app.Bundle
+	data, err := os.ReadFile(filepath.Join(dir, "spec.json"))
+	if err != nil {
+		return b, err
+	}
+	if err = json.Unmarshal(data, &b.Spec); err != nil {
+		return b, err
+	}
+	if err = b.Spec.Validate(); err != nil {
+		return b, err
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "module.*"))
+	if err != nil {
+		return b, err
+	}
+	for _, file := range files {
+		part, err := os.ReadFile(file)
+		if err != nil {
+			return b, err
+		}
+		if len(b.Wasm)+len(part) > app.MaxModule {
+			return b, errors.New("oversized bundle")
+		}
+		b.Wasm = append(b.Wasm, part...)
+	}
+	if len(b.Wasm) == 0 || b.Revision() != expected {
+		return b, errors.New("bundle checksum mismatch")
+	}
+	return b, nil
+}
+
+func Serve(ctx context.Context, dir, expected string) error {
+	b, err := loadPod(dir, expected)
+	if err != nil {
+		return err
+	}
+	engine, err := runner.Compile(ctx, b)
+	if err != nil {
+		return err
+	}
+	defer engine.Close()
+	var ln net.Listener
+	if b.Spec.Kind == "http" {
+		ln, err = net.Listen("tcp", ":"+strconv.Itoa(podPort(b.Spec.Port)))
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+	}
+	return engine.Run(ctx, ln)
+}
