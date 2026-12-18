@@ -57,3 +57,33 @@ func TestSessions(t *testing.T) {
 		t.Fatal(items, err)
 	}
 }
+
+func TestLegacyStateCanBeListedAndDestroyed(t *testing.T) {
+	target := Target{Root: filepath.Join(t.TempDir(), "sessions")}
+	dir := filepath.Join(target.Root, "alice")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"Spec":{"session":"alice","module":"echo.wasm","ports":[8080]},"Revision":"aabbccddeeff1234","BoundPorts":[8080]}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ws := filepath.Join(volumeDir(dir), "workspace")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := target.List(t.Context())
+	if err != nil || len(items) != 1 || items[0].Session != "alice" {
+		t.Fatalf("List failed on legacy state: %+v %v", items, err)
+	}
+	if err := target.Destroy(t.Context(), "alice"); err != nil {
+		t.Fatalf("Destroy failed on legacy state: %v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("session dir survived destroy: %v", err)
+	}
+	if _, err := os.Stat(volumeDir(dir)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("volume dir survived destroy: %v", err)
+	}
+}

@@ -302,7 +302,11 @@ func (t Target) Up(ctx context.Context, b app.Bundle) error {
 	previous, err := read(dir)
 	exists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &syntaxErr) && !errors.As(err, &typeErr) {
+			return err
+		}
 	}
 	next := state{Spec: b.Spec, Revision: b.Revision(), BoundPorts: maps.Clone(b.Spec.Ports)}
 	if len(b.Spec.Ports) == 0 && len(previous.Spec.Ports) == 0 && previous.BoundPorts["http"] != 0 {
@@ -371,7 +375,7 @@ func (t Target) remove(ctx context.Context, name string, purge bool) error {
 	defer cmdLock.Close()
 
 	dir := filepath.Join(t.Root, name)
-	if _, err := read(dir); err == nil {
+	if _, err := os.Stat(dir); err == nil {
 		if err = stop(ctx, dir); err != nil {
 			return err
 		}
@@ -408,7 +412,7 @@ func (t Target) Put(_ context.Context, name, p string, in io.Reader, emptyOnly b
 	return app.Unpack(ws, p, in, emptyOnly)
 }
 
-func (t Target) List(ctx context.Context) ([]app.Status, error) {
+func (t Target) List(_ context.Context) ([]app.Status, error) {
 	items := []app.Status{}
 	dirs, err := os.ReadDir(t.Root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -426,12 +430,20 @@ func (t Target) List(ctx context.Context) ([]app.Status, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err != nil {
-			return nil, err
+		live, liveErr := active(dir)
+		if liveErr != nil {
+			return nil, liveErr
 		}
-		live, err := active(dir)
 		if err != nil {
-			return nil, err
+			if app.Name(d.Name()) != nil {
+				continue
+			}
+			st := "stopped"
+			if live {
+				st = "ready"
+			}
+			items = append(items, app.Status{Session: d.Name(), State: st, Revision: "-"})
+			continue
 		}
 		item := app.Status{Session: s.Spec.Session, State: "stopped", Revision: s.Revision}
 		if live {

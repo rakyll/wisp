@@ -113,7 +113,7 @@ func ReadSpec(path string) (Spec, error) {
 	return s, nil
 }
 
-func (s Spec) ModulePath(path string) string {
+func (s Spec) modulePath(path string) string {
 	if filepath.IsAbs(s.Module) {
 		return s.Module
 	}
@@ -125,7 +125,7 @@ func Load(path string) (Bundle, error) {
 	if err != nil {
 		return Bundle{}, err
 	}
-	f, err := os.Open(s.ModulePath(path))
+	f, err := os.Open(s.modulePath(path))
 	if err != nil {
 		return Bundle{}, err
 	}
